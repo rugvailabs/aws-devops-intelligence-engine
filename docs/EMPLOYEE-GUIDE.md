@@ -17,19 +17,28 @@ User-scope install (default) covers every project on your machine; project scope
 
 ## 3. Set up AWS access yourself, in a real local terminal
 
-This is the step most likely to go wrong, so do it carefully:
+This is the step most likely to go wrong, so do it carefully. Ask your administrator which authentication method your organization uses - usually one of these two:
 
-- Open an actual terminal application on your own computer - PowerShell, Command Prompt, Git Bash, or Terminal.app. **Not** a browser tab, not AWS CloudShell, not anything your agent opens for you. Those run somewhere else and won't be visible to the tools on your machine.
-- Run `aws configure --profile <name>` (ask your admin what `<name>` and region should be), or `aws configure set <key> <value> --profile <name>` for each of `aws_access_key_id`, `aws_secret_access_key`, `region`, and `output` (use `json`). Type or paste each value into exactly the command it belongs to - a value pasted into the wrong line (for example, the secret key landing in the region field) will not produce an obvious error until later, and when it does surface, the error message will not explain what's actually wrong.
-- Never tell your agent the access key or secret key, in chat or otherwise. It will never ask you for them. If it ever does, stop and tell your administrator.
+**AWS SSO / IAM Identity Center (preferred - no long-lived secret ever stored on your machine):**
+- Open an actual terminal application on your own computer - PowerShell, Command Prompt, Git Bash, or Terminal.app. **Not** a browser tab, not AWS CloudShell, not anything your agent opens for you. Those run somewhere else, are not visible to the tools on your machine, and commands typed there will not take effect locally.
+- Run `aws configure sso --profile <name>` (ask your admin for the start URL, region, and `<name>`). It opens your browser for you to log in and pick an account/role - that part is normal and expected.
+- Whenever your session expires, you'll need to run `aws sso login --profile <name>` again and complete the browser step. This is an unavoidable, human-only action - your agent cannot and will not do it for you. Once you've logged in, just tell your agent to continue; it resumes exactly where it left off.
+
+**Static access keys (if your admin issues these instead):**
+- In the same kind of real local terminal as above, run `aws configure --profile <name>`, or `aws configure set <key> <value> --profile <name>` for each of `aws_access_key_id`, `aws_secret_access_key`, `region`, and `output` (use `json`). Type or paste each value into exactly the command it belongs to - a value pasted into the wrong line (for example, the secret key landing in the region field) will not produce an obvious error until later, and when it does surface, the error message will not explain what's actually wrong.
+
+Either way: never tell your agent the access key or secret key, in chat or otherwise. It will never ask you for them. If it ever does, stop and tell your administrator.
 
 ## 4. Validate your credentials before anything else
 
-Before `init`, ask your agent to run `check-credentials --profile <name>` (or run it yourself: `python <path-to-adie.py> check-credentials --profile <name>`). It never prints your secret or access key, and it will not echo back a region value that fails to look like a real AWS region - that specific shape of mistake (a credential pasted into the wrong field) is exactly what it's designed to catch early, before it turns into a confusing error later. It reports one of:
-- `MISSING_TOOL` - the AWS CLI isn't installed or isn't on your PATH. Install it and retry.
-- `INCOMPLETE` - one or more of the access key, secret key, or region isn't set for that profile (the `missing` list says which). Go back to step 3 for just that value.
-- `AUTH_FAILED` - everything is present and well-formed locally, but AWS rejected it. Usually means the key/secret pair is incomplete, mismatched, or expired - re-run `aws configure` for that profile with the complete pair from your administrator, rather than guessing which half is wrong.
+Before `init`, ask your agent to run `check-credentials --profile <name>` (or run it yourself: `python <path-to-adie.py> check-credentials --profile <name>`). It automatically detects whether your profile uses SSO, static access keys, or something your admin configured (role assumption, `credential_process`), and checks only what that method actually needs. It never prints your secret or access key, and it will not echo back a region value that fails to look like a real AWS region - that specific shape of mistake (a credential pasted into the wrong field) is exactly what it's designed to catch early, before it turns into a confusing error later. It reports one of:
+- `MISSING_TOOL` - the AWS CLI isn't installed, or you just installed it but haven't opened a new terminal window yet (PATH changes don't apply to an already-open terminal - close it and open a new one).
+- `UNCONFIGURED` - this profile doesn't exist yet. Go back to step 3.
+- `INCOMPLETE` - something is set up but missing a piece (the `missing` list says which, and `next_step` says exactly what to run). Go back to step 3 for just that value.
+- `AUTH_FAILED` - everything is present and well-formed locally, but AWS rejected it. For SSO, this almost always means you need to run `aws sso login --profile <name>` again (see step 3) - re-run `check-credentials` afterward to confirm, then continue. For static keys, it usually means the key/secret pair is incomplete, mismatched, or expired - re-run `aws configure` with the complete pair from your administrator rather than guessing which half is wrong.
 - `OK` - you're ready for `init`. It also shows your AWS account ID and identity ARN so you can confirm it's the right account before doing anything else.
+
+If you're not sure whether you're in the right terminal, run `doctor` - its `hostname` and `home` fields should match your own computer. A browser-based remote shell (like AWS CloudShell) will show different values, which is the tell that commands typed there won't reach your actual machine.
 
 ## 5. What ADIE can actually deploy
 

@@ -1,5 +1,5 @@
 # Acceptance and release gates
-2.0.0-rc1 status: the Local gate below is fully met (187 tests, lint, all 12 Terraform modules validated/checkov-clean - see docs/TEST-RESULTS.md). The Sandbox gate is a deliberately separate, not-yet-run stage - a release candidate is not a release; nothing in this repository has been applied against a real AWS account.
+2.0.0-rc1 status: the Local gate below is fully met (202 tests, lint, all 12 Terraform modules validated/checkov-clean - see docs/TEST-RESULTS.md). The Sandbox gate is a deliberately separate, not-yet-run stage - a release candidate is not a release; nothing in this repository has been applied against a real AWS account.
 ## Local (no credentials/network)
 Run python -m unittest discover -s tests -v from repo. Check skill frontmatter and reference paths, installer on temporary project scope, scan fixture stacks, config/plan checks, approvals, AWS account mismatch, changed artifact and Terraform actions, mock static deploy behavior. Record exact failures and rerun. Review Terraform formatting and validate with pinned Terraform/provider in sandbox; unavailable tools must be recorded, not assumed passed.
 ## Sandbox (requires human AWS budget and authorization)

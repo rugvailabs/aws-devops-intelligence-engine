@@ -1351,69 +1351,149 @@ class TestADIE(unittest.TestCase):
     def test_diagnose_cli_registered(self):
         self.assertEqual(adie.parser().parse_args(["diagnose"]).cmd,"diagnose")
 
-    # --- check-credentials: pre-init profile diagnosis, never echoes a secret -----
+    # --- check-credentials: pre-init profile diagnosis, SSO/role/static auto-detect ---
+    def configure_get_effect(self,values,sts_response=None,sts_refusal=None):
+        def side_effect(args,**kw):
+            if args[0]=="aws" and len(args)>2 and args[1]=="configure" and args[2]=="get":
+                v=values.get(args[3])
+                if v is None: raise adie.Refusal("not set")
+                return v+"\n"
+            if "sts" in args:
+                if sts_refusal: raise sts_refusal
+                return json.dumps(sts_response or {})
+            raise AssertionError(args)
+        return side_effect
     def test_check_credentials_rejects_invalid_profile_name(self):
         with self.assertRaisesRegex(adie.Refusal,"Invalid profile name"):
             adie.check_credentials("not a profile!!")
-    @patch.object(adie.shutil,"which",return_value=None)
+    @patch.object(adie,"locate_tool",return_value=(None,False))
     def test_check_credentials_missing_tool(self, _):
         result=adie.check_credentials("adie-sandbox")
         self.assertEqual(result["status"],"MISSING_TOOL")
-    @patch.object(adie.shutil,"which",return_value="/usr/bin/aws")
+    @patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True))
+    @patch.object(adie,"run")
+    def test_check_credentials_unconfigured_profile(self, run, _):
+        run.side_effect=self.configure_get_effect({})
+        result=adie.check_credentials("adie-sandbox")
+        self.assertEqual(result["status"],"UNCONFIGURED")
+        self.assertIn("aws configure sso",result["reason"])
+    @patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True))
     @patch.object(adie,"run")
     def test_check_credentials_incomplete_missing_secret(self, run, _):
-        def side_effect(args,**kw):
-            if args[3]=="aws_access_key_id": return "AKIA...\n"
-            if args[3]=="aws_secret_access_key": raise adie.Refusal("not set")
-            if args[3]=="region": return "ap-south-1\n"
-            raise AssertionError(args)
-        run.side_effect=side_effect
+        run.side_effect=self.configure_get_effect({"aws_access_key_id":"AKIA...","region":"ap-south-1"})
         result=adie.check_credentials("adie-sandbox")
         self.assertEqual(result["status"],"INCOMPLETE")
+        self.assertEqual(result["auth_method"],"static-credentials")
         self.assertIn("aws_secret_access_key",result["missing"])
         self.assertTrue(result["access_key_set"]); self.assertFalse(result["secret_key_set"])
-    @patch.object(adie.shutil,"which",return_value="/usr/bin/aws")
+    @patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True))
     @patch.object(adie,"run")
     def test_check_credentials_region_holding_secret_value_never_echoed(self, run, _):
         # Reproduces the real failure: a secret access key pasted into the region field.
         bad_region="FAKEzzNotARealRegionLooksLikeASecretKey000"
-        def side_effect(args,**kw):
-            if args[3]=="aws_access_key_id": return "AKIAEXAMPLE\n"
-            if args[3]=="aws_secret_access_key": return "secretvalue\n"
-            if args[3]=="region": return bad_region+"\n"
-            raise AssertionError(args)
-        run.side_effect=side_effect
+        run.side_effect=self.configure_get_effect({"aws_access_key_id":"AKIAEXAMPLE","aws_secret_access_key":"secretvalue","region":bad_region})
         result=adie.check_credentials("adie-sandbox")
         self.assertEqual(result["status"],"INCOMPLETE")
         self.assertFalse(result["region_valid_format"])
         self.assertNotIn("region",result)  # never echo back a value that fails format validation
         self.assertTrue(any("paste error" in m for m in result["missing"]))
-    @patch.object(adie.shutil,"which",return_value="/usr/bin/aws")
+    @patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True))
     @patch.object(adie,"run")
-    def test_check_credentials_ok(self, run, _):
-        def side_effect(args,**kw):
-            if args[0]=="aws" and args[1]=="configure":
-                return {"aws_access_key_id":"AKIAEXAMPLE\n","aws_secret_access_key":"secretvalue\n","region":"ap-south-1\n"}[args[3]]
-            if "sts" in args: return json.dumps({"Account":"123456789012","Arn":"arn:aws:iam::123456789012:user/adie-sandbox"})
-            raise AssertionError(args)
-        run.side_effect=side_effect
+    def test_check_credentials_ok_static(self, run, _):
+        run.side_effect=self.configure_get_effect({"aws_access_key_id":"AKIAEXAMPLE","aws_secret_access_key":"secretvalue","region":"ap-south-1"},
+                                                    sts_response={"Account":"123456789012","Arn":"arn:aws:iam::123456789012:user/adie-sandbox"})
         result=adie.check_credentials("adie-sandbox")
         self.assertEqual(result["status"],"OK")
+        self.assertEqual(result["auth_method"],"static-credentials")
         self.assertEqual(result["account_id"],"123456789012")
         self.assertEqual(result["region"],"ap-south-1")
-    @patch.object(adie.shutil,"which",return_value="/usr/bin/aws")
+        self.assertIn("init",result["next_step"])
+    @patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True))
     @patch.object(adie,"run")
     def test_check_credentials_auth_failed_no_raw_error_leaked(self, run, _):
-        def side_effect(args,**kw):
-            if args[0]=="aws" and args[1]=="configure":
-                return {"aws_access_key_id":"AKIAEXAMPLE\n","aws_secret_access_key":"secretvalue\n","region":"ap-south-1\n"}[args[3]]
-            if "sts" in args: raise adie.Refusal("aws command failed (code 254). Review sanitized local diagnostics; do not retry blindly.")
-            raise AssertionError(args)
-        run.side_effect=side_effect
+        run.side_effect=self.configure_get_effect({"aws_access_key_id":"AKIAEXAMPLE","aws_secret_access_key":"secretvalue","region":"ap-south-1"},
+                                                    sts_refusal=adie.Refusal("aws command failed (code 254). Review sanitized local diagnostics; do not retry blindly."))
         result=adie.check_credentials("adie-sandbox")
         self.assertEqual(result["status"],"AUTH_FAILED")
         self.assertNotIn("secretvalue",json.dumps(result))
     def test_check_credentials_cli_registered(self):
         ns=adie.parser().parse_args(["check-credentials","--profile","adie-sandbox"])
         self.assertEqual(ns.profile,"adie-sandbox")
+
+    # --- detect_auth_method: SSO, role-assumption, credential_process, static, none ---
+    @patch.object(adie,"run")
+    def test_detect_auth_method_sso_session(self, run):
+        run.side_effect=self.configure_get_effect({"sso_session":"my-sso"})
+        self.assertEqual(adie.detect_auth_method("p"),"sso")
+    @patch.object(adie,"run")
+    def test_detect_auth_method_legacy_sso_start_url(self, run):
+        run.side_effect=self.configure_get_effect({"sso_start_url":"https://example.awsapps.com/start"})
+        self.assertEqual(adie.detect_auth_method("p"),"sso")
+    @patch.object(adie,"run")
+    def test_detect_auth_method_role_assumption(self, run):
+        run.side_effect=self.configure_get_effect({"role_arn":"arn:aws:iam::123456789012:role/x"})
+        self.assertEqual(adie.detect_auth_method("p"),"role-assumption")
+    @patch.object(adie,"run")
+    def test_detect_auth_method_credential_process(self, run):
+        run.side_effect=self.configure_get_effect({"credential_process":"/opt/bin/creds"})
+        self.assertEqual(adie.detect_auth_method("p"),"credential-process")
+    @patch.object(adie,"run")
+    def test_detect_auth_method_static(self, run):
+        run.side_effect=self.configure_get_effect({"aws_access_key_id":"AKIAEXAMPLE"})
+        self.assertEqual(adie.detect_auth_method("p"),"static-credentials")
+    @patch.object(adie,"run")
+    def test_detect_auth_method_unconfigured(self, run):
+        run.side_effect=self.configure_get_effect({})
+        self.assertEqual(adie.detect_auth_method("p"),"unconfigured")
+
+    # --- check-credentials with SSO: no access-key/secret-key expected, right guidance ---
+    @patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True))
+    @patch.object(adie,"run")
+    def test_check_credentials_sso_incomplete_missing_region_not_missing_keys(self, run, _):
+        run.side_effect=self.configure_get_effect({"sso_session":"my-sso"})
+        result=adie.check_credentials("adie-sso")
+        self.assertEqual(result["status"],"INCOMPLETE")
+        self.assertEqual(result["auth_method"],"sso")
+        self.assertNotIn("access_key_set",result)  # SSO profiles never need a static key
+        self.assertEqual(result["missing"],["region"])
+    @patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True))
+    @patch.object(adie,"run")
+    def test_check_credentials_sso_auth_failed_tells_user_to_login(self, run, _):
+        run.side_effect=self.configure_get_effect({"sso_session":"my-sso","region":"ap-south-1"},
+                                                    sts_refusal=adie.Refusal("session expired"))
+        result=adie.check_credentials("adie-sso")
+        self.assertEqual(result["status"],"AUTH_FAILED")
+        self.assertIn("aws sso login --profile adie-sso",result["next_step"])
+    @patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True))
+    @patch.object(adie,"run")
+    def test_check_credentials_sso_ok(self, run, _):
+        run.side_effect=self.configure_get_effect({"sso_session":"my-sso","region":"ap-south-1"},
+                                                    sts_response={"Account":"123456789012","Arn":"arn:aws:sts::123456789012:assumed-role/x/y"})
+        result=adie.check_credentials("adie-sso")
+        self.assertEqual(result["status"],"OK")
+        self.assertEqual(result["auth_method"],"sso")
+
+    # --- Windows terminal/tool-detection resilience ---
+    def test_locate_tool_found_on_path(self):
+        with patch.object(adie.shutil,"which",return_value="/usr/bin/git"):
+            self.assertEqual(adie.locate_tool("git"),("/usr/bin/git",True))
+    @patch.object(adie.sys,"platform","win32")
+    @patch.object(adie.shutil,"which",return_value=None)
+    def test_locate_tool_windows_fallback_when_installed_but_not_on_path(self, which):
+        with patch.object(adie.Path,"is_file",return_value=True):
+            path,on_path=adie.locate_tool("aws")
+        self.assertFalse(on_path); self.assertIn("AWSCLIV2",path)
+    @patch.object(adie.sys,"platform","linux")
+    @patch.object(adie.shutil,"which",return_value=None)
+    def test_locate_tool_no_windows_fallback_on_other_platforms(self, which):
+        self.assertEqual(adie.locate_tool("aws"),(None,False))
+    def test_doctor_reports_hostname_and_home(self):
+        result=adie.doctor()
+        self.assertIn("hostname",result); self.assertIn("home",result)
+    @patch.object(adie,"locate_tool")
+    def test_doctor_surfaces_path_warning_when_found_off_path(self, locate_tool):
+        locate_tool.side_effect=lambda name:(r"C:\Program Files\Amazon\AWSCLIV2\aws.exe",False) if name=="aws" else (None,False)
+        result=adie.doctor()
+        self.assertIn("aws",result["path_warnings"])
+        self.assertTrue(result["tools"]["aws"])
 if __name__=="__main__": unittest.main()

@@ -9,6 +9,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import platform
 import re
 import secrets
 import shutil
@@ -264,8 +265,24 @@ def clean_env(config=None):
                    TF_IN_AUTOMATION="1", TF_INPUT="0")
     return env
 
+# Windows-only fallback install locations, checked only when the tool is not already
+# resolvable via PATH. Covers the common "just installed, didn't reopen the terminal"
+# case (PATH changes do not apply to an already-open shell) without claiming to solve
+# this for every tool - only ones with one official, predictable install location.
+WINDOWS_FALLBACK_TOOL_PATHS = {"aws": [r"C:\Program Files\Amazon\AWSCLIV2\aws.exe"]}
+
+def locate_tool(name):
+    # Returns (path_or_None, found_on_path). A path with found_on_path=False means the
+    # tool exists but subprocess.run still needs the full path to execute it reliably.
+    found = shutil.which(name)
+    if found: return found, True
+    if sys.platform == "win32":
+        for candidate in WINDOWS_FALLBACK_TOOL_PATHS.get(name, []):
+            if Path(candidate).is_file(): return candidate, False
+    return None, False
+
 def run(args, cwd=None, config=None, timeout=90):
-    tool = shutil.which(args[0])
+    tool, _ = locate_tool(args[0])
     require(tool, f"Missing tool: {args[0]}. Run doctor.")
     try:
         proc = subprocess.run([tool, *args[1:]], cwd=cwd, env=clean_env(config), capture_output=True, text=True, timeout=timeout)
@@ -1126,47 +1143,87 @@ def rollback(p,cfg):
     return release_adapter(current_pattern(p))["rollback"](p,cfg)
 
 def doctor():
-    return {"version":VERSION,"python":sys.version.split()[0],"tools":{x:bool(shutil.which(x)) for x in ("aws","terraform","git","gh","docker","node","npm")},"note":"Presence only. Verify versions from trusted installers and authenticate separately."}
+    tools={}; path_warnings={}
+    for x in ("aws","terraform","git","gh","docker","node","npm"):
+        path,on_path=locate_tool(x)
+        tools[x]=bool(path)
+        if path and not on_path: path_warnings[x]=f"Found at {path} but not on this terminal's PATH - close and reopen your terminal (PATH changes do not apply to an already-open one), or add it to PATH, then retry."
+    result={"version":VERSION,"python":sys.version.split()[0],"tools":tools,
+            "hostname":platform.node(),"home":str(Path.home()),
+            "note":"Presence only. Verify versions from trusted installers and authenticate separately. hostname/home help confirm you're in the terminal you think you're in - e.g. a browser-based remote shell will show a different hostname/home than your own machine."}
+    if path_warnings: result["path_warnings"]=path_warnings
+    return result
+
+def _configure_get(profile,key):
+    try: return run(["aws","configure","get",key,"--profile",profile]).strip()
+    except Refusal: return ""
+
+def detect_auth_method(profile):
+    # Classifies how a profile is configured, without ever reading a secret value, so
+    # check_credentials can apply the right check and the right guidance for each: a
+    # missing access key is expected and fine for SSO/role/credential-process profiles,
+    # not a sign of a broken setup the way it would be for static-credentials ones.
+    if _configure_get(profile,"sso_session") or _configure_get(profile,"sso_start_url"): return "sso"
+    if _configure_get(profile,"credential_process"): return "credential-process"
+    if _configure_get(profile,"role_arn"): return "role-assumption"
+    if _configure_get(profile,"aws_access_key_id"): return "static-credentials"
+    return "unconfigured"
+
+AUTH_METHOD_GUIDANCE = {
+    "sso": "Run `aws sso login --profile {profile}` yourself in a real local terminal, complete the browser login, then re-run check-credentials.",
+    "role-assumption": "Confirm the role's trust policy and the source profile/credential source are correctly set up with your administrator, then re-run check-credentials.",
+    "credential-process": "Confirm the configured credential_process command runs successfully on its own and prints valid credentials, then re-run check-credentials.",
+    "static-credentials": "Re-run `aws configure set ...` for the missing or incorrect field(s) yourself in your own local terminal, then re-run check-credentials.",
+    "unconfigured": "Set up this profile first, in your own local terminal, never by pasting values to an agent: `aws configure sso --profile {profile}` for AWS SSO/IAM Identity Center, or `aws configure --profile {profile}` for a static access key pair.",
+}
 
 def check_credentials(profile):
-    # Diagnoses a named AWS CLI profile before any project/config exists. Never prints a raw
-    # secret or access key, and never echoes back a "region" value that fails to look like a
-    # real AWS region - exactly the failure mode that bit a real session: a secret access key
-    # pasted into the region field, which then leaked into a raw botocore endpoint-URL error
-    # once a live call was attempted. Catching that locally, before any AWS call, is the point.
+    # Diagnoses a named AWS CLI profile before any project/config exists, for any of the
+    # auth methods the AWS CLI itself supports (SSO, role assumption, credential_process,
+    # static access keys) - auto-detected, not assumed to always be static keys. Never
+    # prints a raw secret or access key, and never echoes back a "region" value that fails
+    # to look like a real AWS region - exactly the failure mode that bit a real session: a
+    # secret access key pasted into the region field, which then leaked into a raw
+    # botocore endpoint-URL error once a live call was attempted. Catching that locally,
+    # before any AWS call, is the point.
     require(bool(PROFILE.fullmatch(profile)),"Invalid profile name.")
-    if not shutil.which("aws"):
-        return {"profile":profile,"status":"MISSING_TOOL","reason":"AWS CLI not found on PATH. Run doctor."}
-    def configured(key):
-        try: return run(["aws","configure","get",key,"--profile",profile]).strip()
-        except Refusal: return ""
-    access_key_set=bool(configured("aws_access_key_id"))
-    secret_key_set=bool(configured("aws_secret_access_key"))
-    region_value=configured("region")
+    tool,_=locate_tool("aws")
+    if not tool:
+        return {"profile":profile,"status":"MISSING_TOOL","reason":"AWS CLI not found. Run doctor."}
+    method=detect_auth_method(profile)
+    if method=="unconfigured":
+        return {"profile":profile,"status":"UNCONFIGURED","auth_method":method,
+                "reason":AUTH_METHOD_GUIDANCE["unconfigured"].format(profile=profile)}
+    region_value=_configure_get(profile,"region")
     region_set=bool(region_value)
     region_valid=bool(region_set and REGION.fullmatch(region_value))
-    result={"profile":profile,"access_key_set":access_key_set,"secret_key_set":secret_key_set,
-            "region_set":region_set,"region_valid_format":region_valid}
+    result={"profile":profile,"auth_method":method,"region_set":region_set,"region_valid_format":region_valid}
     if region_valid: result["region"]=region_value
     missing=[]
-    if not access_key_set: missing.append("aws_access_key_id")
-    if not secret_key_set: missing.append("aws_secret_access_key")
+    if method=="static-credentials":
+        access_key_set=bool(_configure_get(profile,"aws_access_key_id"))
+        secret_key_set=bool(_configure_get(profile,"aws_secret_access_key"))
+        result["access_key_set"]=access_key_set; result["secret_key_set"]=secret_key_set
+        if not access_key_set: missing.append("aws_access_key_id")
+        if not secret_key_set: missing.append("aws_secret_access_key")
     if not region_set: missing.append("region")
     elif not region_valid: missing.append("region (set, but does not look like a valid AWS region - check for a paste error, e.g. a credential value landing in the wrong field)")
     if missing:
         result["status"]="INCOMPLETE"; result["missing"]=missing
+        result["next_step"]=AUTH_METHOD_GUIDANCE[method].format(profile=profile)
         return result
     try:
         raw=run(["aws","--profile",profile,"--region",region_value,"--no-cli-pager","--output","json","sts","get-caller-identity"],
                 config={"profile":profile,"region":region_value},timeout=20)
     except Refusal:
         result["status"]="AUTH_FAILED"
-        result["reason"]=("Credentials are present and well-formed locally, but the identity check failed. Do not retry "
-                           "blindly - verify the access key and secret are a complete, matching, non-expired pair. This "
-                           "tool will not print the raw AWS error, since it can echo back credential material.")
+        result["reason"]=(f"Credentials are present and well-formed locally ({method}), but the identity check failed. "
+                           "This tool will not print the raw AWS error, since it can echo back credential material.")
+        result["next_step"]=AUTH_METHOD_GUIDANCE[method].format(profile=profile)
         return result
     identity=json.loads(raw) if raw.strip() else {}
     result["status"]="OK"; result["account_id"]=identity.get("Account"); result["arn"]=identity.get("Arn")
+    result["next_step"]="Credentials verified - continue with init."
     return result
 
 def init(p,a):
