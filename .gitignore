@@ -1,0 +1,15 @@
+.adie/
+.env
+.env.*
+!.env.example
+*.tfstate
+*.tfstate.*
+*.tfplan
+.terraform/
+*.pem
+*.key
+__pycache__/
+*.pyc
+node_modules/
+.venv/
+dist/

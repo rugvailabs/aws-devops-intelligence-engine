@@ -1,0 +1,2 @@
+# Maintaining ADIE
+Read skills/adie/SKILL.md and docs/ARCHITECTURE.md. Keep automatic AWS mutations deliberately narrow, typed, reviewed and testable. Never turn a guided path into automatic execution without tests and a documented IAM boundary. Tests must not use real credentials or contact AWS by default. Keep secrets, plans, state and .adie out of Git. Do not publish releases or create live resources during development. Version the package; update capability matrix and regression tests when adding workflows.

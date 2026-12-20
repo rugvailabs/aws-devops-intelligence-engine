@@ -1,0 +1,2 @@
+# Acceptance fixtures
+static/public is a complete minimal static artifact for the first live sandbox smoke test. MERN and Next/FastAPI are tiny source fixtures for detection and architecture planning; they are not production apps and have not had dependencies installed or runtime tests. Pin dependency versions/lockfiles, update security advisories, and configure databases/environment before real testing. They intentionally do not include AWS secrets.

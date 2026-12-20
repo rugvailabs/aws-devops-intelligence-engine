@@ -1,0 +1,1 @@
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"required":["review","approved_at","nonce"],"properties":{"review":{"type":"string","pattern":"^[0-9a-f]{64}$"},"approved_at":{"type":"string","format":"date-time"},"nonce":{"type":"string","pattern":"^[0-9a-f]{32}$"}}}

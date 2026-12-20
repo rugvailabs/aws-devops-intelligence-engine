@@ -1,0 +1,1 @@
+{"name":"adie-mern-api","private":true,"type":"module","scripts":{"start":"node index.js"},"dependencies":{"express":"^4.21.0","mongoose":"^8.0.0"}}
