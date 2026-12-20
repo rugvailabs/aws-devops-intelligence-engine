@@ -27,3 +27,4 @@ Use exact installed script path in your real app. See skills/adie/references/12-
 ## Read before deployment
 See SECURITY.md, docs/ADMIN-GUIDE.md, docs/ACCEPTANCE.md and docs/ARCHITECTURE.md. No code can guarantee agent safety if credentials or terminal are unrestricted. All live AWS, Terraform provider, GitHub and agent compatibility acceptance tests require an authorized sandbox and human review. Never store AWS credentials in GitHub. Local plan estimates are supplied, not measured bills. Private GitHub distribution: create your private repo and push this reviewed package yourself. Do not commit .adie or secret files.
 "# aws-devops-intelligence-engine" 
+"# aws-devops-intelligence-engine" 
