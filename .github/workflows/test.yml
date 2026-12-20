@@ -17,3 +17,124 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests -v
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --disable-pip-version-check ruff mypy
+      - run: ruff check skills/adie/scripts/adie.py tests/test_adie.py
+      - run: mypy --ignore-missing-imports --no-error-summary skills/adie/scripts/adie.py
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: '1.10.5'
+          terraform_wrapper: false
+      - run: terraform fmt -check -diff skills/adie/assets/terraform/static skills/adie/assets/terraform/ecs skills/adie/assets/terraform/dynamodb skills/adie/assets/terraform/rds-postgres skills/adie/assets/terraform/lambda skills/adie/assets/terraform/github-oidc skills/adie/assets/terraform/ec2 skills/adie/assets/terraform/lightsail skills/adie/assets/terraform/amplify skills/adie/assets/terraform/mongodb-atlas skills/adie/assets/terraform/bedrock-access skills/adie/assets/terraform/eks
+      - name: terraform validate (static)
+        working-directory: skills/adie/assets/terraform/static
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: terraform validate (ecs)
+        working-directory: skills/adie/assets/terraform/ecs
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: terraform validate (dynamodb)
+        working-directory: skills/adie/assets/terraform/dynamodb
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: terraform validate (rds-postgres)
+        working-directory: skills/adie/assets/terraform/rds-postgres
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: terraform validate (lambda)
+        working-directory: skills/adie/assets/terraform/lambda
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: terraform validate (github-oidc)
+        working-directory: skills/adie/assets/terraform/github-oidc
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: terraform validate (ec2)
+        working-directory: skills/adie/assets/terraform/ec2
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: terraform validate (lightsail)
+        working-directory: skills/adie/assets/terraform/lightsail
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: terraform validate (amplify)
+        working-directory: skills/adie/assets/terraform/amplify
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: terraform validate (mongodb-atlas)
+        # checkov has no rule corpus for this provider (AWS/Azure/GCP-focused), so fmt/validate
+        # is the full CI gate for this one module - not a silently skipped scan.
+        working-directory: skills/adie/assets/terraform/mongodb-atlas
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: terraform validate (bedrock-access)
+        working-directory: skills/adie/assets/terraform/bedrock-access
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: terraform validate (eks)
+        working-directory: skills/adie/assets/terraform/eks
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --disable-pip-version-check checkov
+      # Skip-lists are the v1 scope already documented in references/05-infrastructure.md and
+      # SECURITY.md (no WAF/custom domain/HTTPS/access logging/cross-region/KMS yet) - gates on
+      # any NEW finding per module, not on this already-reviewed, already-accepted baseline.
+      - run: >
+          checkov --quiet --compact -d skills/adie/assets/terraform/static --framework terraform
+          --skip-check CKV_AWS_86,CKV_AWS_310,CKV_AWS_374,CKV_AWS_174,CKV_AWS_68,CKV2_AWS_42,CKV2_AWS_47,CKV2_AWS_32,CKV2_AWS_62,CKV_AWS_144,CKV_AWS_18,CKV2_AWS_61,CKV_AWS_145
+      - run: >
+          checkov --quiet --compact -d skills/adie/assets/terraform/ecs --framework terraform
+          --skip-check CKV2_AWS_20,CKV2_AWS_28,CKV_AWS_103,CKV_AWS_136,CKV_AWS_158,CKV_AWS_2,CKV_AWS_260,CKV_AWS_338,CKV_AWS_378,CKV_AWS_65,CKV_AWS_91
+      - run: >
+          checkov --quiet --compact -d skills/adie/assets/terraform/dynamodb --framework terraform
+          --skip-check CKV_AWS_119
+      - run: >
+          checkov --quiet --compact -d skills/adie/assets/terraform/rds-postgres --framework terraform
+          --skip-check CKV_AWS_118,CKV_AWS_157,CKV_AWS_161,CKV2_AWS_30,CKV_AWS_354
+      - run: >
+          checkov --quiet --compact -d skills/adie/assets/terraform/lambda --framework terraform
+          --skip-check CKV_AWS_158,CKV_AWS_338,CKV_AWS_272,CKV_AWS_116,CKV_AWS_115,CKV_AWS_117,CKV_AWS_309,CKV_AWS_76
+      - run: checkov --quiet --compact -d skills/adie/assets/terraform/github-oidc --framework terraform
+      - run: >
+          checkov --quiet --compact -d skills/adie/assets/terraform/ec2 --framework terraform
+          --skip-check CKV_AWS_260,CKV_AWS_126
+      - run: >
+          checkov --quiet --compact -d skills/adie/assets/terraform/lightsail --framework terraform
+          --skip-check CKV_AWS_394
+      - run: checkov --quiet --compact -d skills/adie/assets/terraform/amplify --framework terraform
+      - run: checkov --quiet --compact -d skills/adie/assets/terraform/bedrock-access --framework terraform
+      # CKV_AWS_39 (fully-private endpoint): needs a VPN/bastion into the VPC, out of v1 scope.
+      # CKV_AWS_58 (secrets encryption): no KMS yet, same documented v1-scope decision as elsewhere.
+      # CKV_AWS_38 (public CIDR not 0.0.0.0/0): enforced for real by this module's own Terraform
+      # `validation` block on cluster_endpoint_public_access_cidrs; checkov can't statically resolve
+      # a caller-supplied variable with no default, so it fails closed even though the real control
+      # is in place (verified with `terraform plan` using a 0.0.0.0/0 value, which is rejected).
+      - run: >
+          checkov --quiet --compact -d skills/adie/assets/terraform/eks --framework terraform
+          --skip-check CKV_AWS_39,CKV_AWS_58,CKV_AWS_38

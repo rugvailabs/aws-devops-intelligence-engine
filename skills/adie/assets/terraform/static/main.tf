@@ -94,7 +94,7 @@ resource "aws_cloudfront_distribution" "site" {
     viewer_protocol_policy = "redirect-to-https"
     compress               = true
     # AWS managed CachingOptimized
-    cache_policy_id        = "658327ea-f89d-4fab-a63d-7e88639e58f6"
+    cache_policy_id = "658327ea-f89d-4fab-a63d-7e88639e58f6"
   }
   dynamic "custom_error_response" {
     for_each = var.spa ? toset([403, 404]) : toset([])

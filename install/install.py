@@ -30,7 +30,7 @@ def main():
         if not (SOURCE/"SKILL.md").is_file(): p.error("Extract entire ZIP before installing.")
         path.parent.mkdir(parents=True,exist_ok=True)
         shutil.copytree(SOURCE,path,ignore=shutil.ignore_patterns("__pycache__","*.pyc"))
-        (path/MARKER).write_text(json.dumps({"name":"adie","version":"1.0.0-preview"}),encoding="utf-8")
+        (path/MARKER).write_text(json.dumps({"name":"adie","version":"2.0.0-preview"}),encoding="utf-8")
         print("Installed ADIE:",path)
         print("CLI:",path/"scripts"/"adie.py")
     return 0

@@ -1,6 +1,6 @@
 # ADIE — AWS DevOps Intelligence Engine
-**1.0.0-preview | Portable Claude Code + Codex skill | Local-first**
-ADIE helps beginner developers analyze applications, choose AWS architecture, plan budget and security, and follow safe deployment/maintenance workflows. A guarded static S3 + CloudFront path is implemented. Other AWS patterns are guided, not executed. GitHub OIDC workflow is review-only until administrator configures protections and tests. This is not production-certified software.
+**2.0.0-preview | Portable Claude Code + Codex skill | Local-first**
+ADIE helps beginner developers analyze applications, choose AWS architecture, plan budget and security, and follow safe deployment/maintenance workflows. Five guarded patterns are implemented end to end (plan -> approve -> provision -> release -> approve -> deploy, with rollback where it applies): static S3+CloudFront, ECS Fargate+ALB, DynamoDB, single-instance RDS Postgres, and Lambda+API Gateway. Every other AWS pattern (Amplify, EC2/Lightsail, EKS, MongoDB Atlas, SageMaker, Bedrock, messaging, and any existing-infrastructure adoption) is guided, not executed. GitHub OIDC workflow and IAM trust/permission policies are review-only templates until an administrator configures and tests them. None of the five patterns has been applied against a real AWS account yet (see docs/TEST-RESULTS.md) - this is not production-certified software.
 ## Install (Windows)
 From the extracted repository in PowerShell:
     python install/install.py --agent both
@@ -19,14 +19,10 @@ Open your actual application folder and say "Use ADIE to analyze my project and 
     python skills/adie/scripts/adie.py doctor
 Use exact installed script path in your real app. See skills/adie/references/12-static-quickstart.md for real sandbox path. AWS CLI and Terraform must be installed/verified separately; Git/GitHub CLI/Docker depend on workflow.
 ## Included
-- skills/adie: SKILL.md, Python CLI, 12 domain references, Terraform static template, GitHub review YAML/policies, schemas.
+- skills/adie: SKILL.md, Python CLI, 12 domain references, 5 Terraform modules (static, ecs, dynamodb, rds-postgres, lambda), GitHub review YAML/policies, schemas.
 - install: Windows, Linux/macOS and Python installers.
 - docs: architecture, employee/admin guides, live acceptance criteria.
 - examples: static web, MERN and Next/FastAPI planning fixtures.
-- tests and GitHub CI: local regression suite.
+- tests and GitHub CI: local regression suite (105 tests) plus lint (ruff/mypy) and per-module `terraform fmt`/`validate`/checkov jobs.
 ## Read before deployment
 See SECURITY.md, docs/ADMIN-GUIDE.md, docs/ACCEPTANCE.md and docs/ARCHITECTURE.md. No code can guarantee agent safety if credentials or terminal are unrestricted. All live AWS, Terraform provider, GitHub and agent compatibility acceptance tests require an authorized sandbox and human review. Never store AWS credentials in GitHub. Local plan estimates are supplied, not measured bills. Private GitHub distribution: create your private repo and push this reviewed package yourself. Do not commit .adie or secret files.
-"# aws-devops-intelligence-engine" 
-"# aws-devops-intelligence-engine" 
-"# aws-devops-intelligence-engine" 
-"# aws-devops-intelligence-engine" 

@@ -15,10 +15,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import urllib.request
+import zipfile
 
-VERSION = "1.0.0-preview"
+VERSION = "2.0.0-preview"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -28,11 +28,205 @@ ACCOUNT = re.compile(r"^\d{12}$")
 PROFILE = re.compile(r"^[A-Za-z0-9_.@+=-]{1,128}$")
 BUCKET = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
 PROTECTED = re.compile(rb"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bsk_live_[A-Za-z0-9]+")
-TYPES = {"aws_s3_bucket", "aws_s3_bucket_public_access_block", "aws_s3_bucket_ownership_controls", "aws_s3_bucket_versioning", "aws_s3_bucket_server_side_encryption_configuration", "aws_cloudfront_origin_access_control", "aws_cloudfront_distribution", "aws_s3_bucket_policy"}
+
 class Refusal(Exception): pass
 
 def require(ok, msg):
     if not ok: raise Refusal(msg)
+
+def csv_list(value):
+    items=[x.strip() for x in str(value).split(",") if x.strip()]
+    require(bool(items),"Expected a non-empty comma-separated list.")
+    return items
+
+def ddb_key_type(value):
+    v=str(value).upper()
+    require(v in ("S","N","B"),"DynamoDB key type must be S (string), N (number) or B (binary).")
+    return v
+
+def github_repo(value):
+    v=str(value)
+    require(bool(REPO.fullmatch(v)),"Repository must be exactly owner/repo.")
+    return v
+
+def github_env_name(value):
+    v=str(value)
+    require(bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,64}",v)),"GitHub environment name must be 1-64 chars of letters/digits/._-")
+    return v
+
+def atlas_org_id(value):
+    v=str(value).lower()
+    require(bool(re.fullmatch(r"[0-9a-f]{24}",v)),"MongoDB Atlas org_id must be a 24-character hex ID.")
+    return v
+
+def atlas_region_name(value):
+    v=str(value).upper().replace("-","_")
+    require(bool(re.fullmatch(r"[A-Z]+(?:_[A-Z0-9]+)+",v)),"Invalid Atlas region name.")
+    return v
+
+def non_wildcard_cidr(value):
+    v=str(value)
+    require(bool(re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/\d{1,2}",v)),"Must be a CIDR block, e.g. 203.0.113.0/24.")
+    require(v not in ("0.0.0.0/0","0.0.0.0/1"),"Must not be a wildcard CIDR; 07-database.md requires scoping database access, never 0.0.0.0/0.")
+    return v
+
+def non_wildcard_cidr_list(value):
+    return [non_wildcard_cidr(x) for x in csv_list(value)]
+
+def bedrock_model_ids(value):
+    ids=csv_list(value)
+    for m in ids:
+        require(bool(re.fullmatch(r"[a-z0-9]+(?:[.\-][a-z0-9:]+)+",m)),f"Invalid Bedrock model ID: {m}")
+    return ids
+
+def iam_policy_json(value):
+    try: doc=json.loads(value)
+    except ValueError: raise Refusal("--policy-file does not contain valid JSON.")
+    require(doc.get("Version")=="2012-10-17" and isinstance(doc.get("Statement"),list) and bool(doc["Statement"]),
+            "Policy must be a standard IAM document with at least one Statement.")
+    for s in doc["Statement"]:
+        if s.get("Effect")!="Allow": continue
+        actions=s.get("Action"); actions=[actions] if isinstance(actions,str) else (actions or [])
+        resources=s.get("Resource"); resources=[resources] if isinstance(resources,str) else (resources or [])
+        require("*" not in actions and "iam:*" not in actions and "*" not in resources,
+                "Policy must not grant a wildcard Action or Resource; scope it to exact ARNs/actions and review again.")
+    return json.dumps(doc,sort_keys=True)
+
+def pg_identifier(value):
+    v=str(value)
+    require(bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,62}",v)),"Invalid PostgreSQL identifier: start with a letter, then letters/digits/underscores, max 63 chars.")
+    return v
+
+# Pattern adapter registry: each entry wires one architecture pattern to its Terraform
+# template, allowed resource types and input variables. Adding a pattern here only makes
+# its Terraform wiring reusable by the generic prepare_infra/verify_infra_inputs helpers;
+# it does NOT make it executable (see EXECUTABLE_PATTERNS below).
+PATTERNS = {
+    "static": {
+        "template": ASSETS / "terraform/static/main.tf",
+        "types": {"aws_s3_bucket", "aws_s3_bucket_public_access_block", "aws_s3_bucket_ownership_controls", "aws_s3_bucket_versioning", "aws_s3_bucket_server_side_encryption_configuration", "aws_cloudfront_origin_access_control", "aws_cloudfront_distribution", "aws_s3_bucket_policy"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "bucket_name": name},
+        "opt_vars": {"spa": (bool, bool, False)},
+        "outputs": ("bucket", "distribution_id", "domain"),
+    },
+    "ecs": {
+        "template": ASSETS / "terraform/ecs/main.tf",
+        "types": {"aws_ecr_repository", "aws_cloudwatch_log_group", "aws_iam_role", "aws_iam_role_policy_attachment",
+                  "aws_ecs_cluster", "aws_security_group", "aws_vpc_security_group_ingress_rule", "aws_vpc_security_group_egress_rule",
+                  "aws_lb", "aws_lb_target_group", "aws_lb_listener", "aws_ecs_task_definition", "aws_ecs_service"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
+        "required_vars": {"vpc_id": (str, str), "public_subnet_ids": (csv_list, list), "private_subnet_ids": (csv_list, list)},
+        "opt_vars": {"container_port": (int, int, 8080), "desired_count": (int, int, 1)},
+        "outputs": ("ecr_repository_url", "ecr_repository_name", "cluster_name", "service_name", "alb_dns_name", "alb_arn", "target_group_arn", "log_group_name", "task_family", "execution_role_arn", "task_role_arn", "task_security_group_id"),
+    },
+    "dynamodb": {
+        "template": ASSETS / "terraform/dynamodb/main.tf",
+        "types": {"aws_dynamodb_table"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
+        "required_vars": {"hash_key": (str, str)},
+        "opt_vars": {"hash_key_type": (ddb_key_type, str, "S"), "range_key": (str, str, ""), "range_key_type": (ddb_key_type, str, "S")},
+        "outputs": ("table_name", "table_arn"),
+    },
+    "rds-postgres": {
+        "template": ASSETS / "terraform/rds-postgres/main.tf",
+        "types": {"aws_db_subnet_group", "aws_security_group", "aws_vpc_security_group_ingress_rule", "aws_db_instance"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
+        "required_vars": {"vpc_id": (str, str), "private_subnet_ids": (csv_list, list), "app_security_group_id": (str, str), "db_name": (pg_identifier, str)},
+        "opt_vars": {"engine_version": (str, str, "16"), "instance_class": (str, str, "db.t4g.micro"), "allocated_storage": (int, int, 20)},
+        "outputs": ("db_instance_identifier", "db_endpoint", "db_secret_arn", "db_security_group_id"),
+    },
+    "lambda": {
+        "template": ASSETS / "terraform/lambda/main.tf",
+        "types": {"aws_cloudwatch_log_group", "aws_iam_role", "aws_iam_role_policy_attachment", "aws_lambda_function",
+                  "aws_lambda_alias", "aws_apigatewayv2_api", "aws_apigatewayv2_integration", "aws_apigatewayv2_route",
+                  "aws_apigatewayv2_stage", "aws_lambda_permission"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
+        "opt_vars": {"runtime": (str, str, "python3.13"), "handler": (str, str, "bootstrap.handler"), "memory_size": (int, int, 256), "timeout": (int, int, 10)},
+        "outputs": ("function_name", "function_arn", "alias_name", "api_id", "api_endpoint", "log_group_name", "execution_role_arn"),
+    },
+    "github-oidc": {
+        "template": ASSETS / "terraform/github-oidc/main.tf",
+        "types": {"aws_iam_role", "aws_iam_role_policy"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
+        "required_vars": {"repository": (github_repo, str), "github_environment": (github_env_name, str), "policy_json": (iam_policy_json, str)},
+        "outputs": ("role_arn", "role_name", "oidc_provider_arn"),
+    },
+    "ec2": {
+        "template": ASSETS / "terraform/ec2/main.tf",
+        "types": {"aws_security_group", "aws_vpc_security_group_ingress_rule", "aws_vpc_security_group_egress_rule",
+                  "aws_iam_role", "aws_iam_role_policy_attachment", "aws_iam_instance_profile", "aws_instance", "aws_eip"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
+        "required_vars": {"vpc_id": (str, str), "subnet_id": (str, str)},
+        "opt_vars": {"instance_type": (str, str, "t3.micro"), "root_volume_size": (int, int, 20)},
+        "outputs": ("instance_id", "public_ip", "security_group_id", "instance_role_arn"),
+    },
+    "lightsail": {
+        "template": ASSETS / "terraform/lightsail/main.tf",
+        "types": {"aws_lightsail_instance", "aws_lightsail_instance_public_ports", "aws_lightsail_static_ip", "aws_lightsail_static_ip_attachment"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
+        "opt_vars": {"bundle_id": (str, str, "nano_3_0"), "blueprint_id": (str, str, "amazon_linux_2")},
+        "outputs": ("instance_name", "public_ip"),
+    },
+    "amplify": {
+        "template": ASSETS / "terraform/amplify/main.tf",
+        "types": {"aws_amplify_app"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
+        "opt_vars": {"platform": (str, str, "WEB")},
+        "outputs": ("app_id", "default_domain"),
+    },
+    "mongodb-atlas": {
+        "template": ASSETS / "terraform/mongodb-atlas/main.tf",
+        "types": {"mongodbatlas_project", "random_password", "mongodbatlas_advanced_cluster", "mongodbatlas_database_user", "mongodbatlas_project_ip_access_list"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
+        "required_vars": {"org_id": (atlas_org_id, str), "atlas_region": (atlas_region_name, str), "allowed_cidr": (non_wildcard_cidr, str)},
+        "opt_vars": {"db_username": (str, str, "adie_admin"), "db_name": (str, str, "app")},
+        "outputs": ("project_id", "cluster_name", "db_username"),
+    },
+    "bedrock-access": {
+        "template": ASSETS / "terraform/bedrock-access/main.tf",
+        "types": {"aws_iam_policy"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
+        "required_vars": {"model_ids": (bedrock_model_ids, list)},
+        "outputs": ("policy_arn", "policy_name"),
+    },
+    "eks": {
+        "template": ASSETS / "terraform/eks/main.tf",
+        "types": {"aws_iam_role", "aws_iam_role_policy_attachment", "aws_eks_cluster", "aws_eks_node_group"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
+        "required_vars": {"subnet_ids": (csv_list, list), "cluster_endpoint_public_access_cidrs": (non_wildcard_cidr_list, list)},
+        "opt_vars": {"instance_types": (csv_list, list, "t3.medium"), "desired_size": (int, int, 2), "min_size": (int, int, 1), "max_size": (int, int, 3)},
+        "outputs": ("cluster_name", "cluster_arn", "cluster_endpoint", "cluster_security_group_id", "node_group_name"),
+    },
+}
+# Patterns approved for live execution in this version. A new PATTERNS entry is inert
+# (plan/prepare refuse it via assert_plan) until explicitly added here after its own
+# review and tests, per AGENTS.md: "never turn a guided path into automatic execution
+# without tests and a documented IAM boundary."
+EXECUTABLE_PATTERNS = {"static", "ecs", "dynamodb", "rds-postgres", "lambda", "github-oidc", "ec2", "lightsail", "amplify", "mongodb-atlas", "bedrock-access", "eks"}
 
 def now(): return dt.datetime.now(dt.timezone.utc)
 def digest(data): return hashlib.sha256(data).hexdigest()
@@ -81,8 +275,11 @@ def run(args, cwd=None, config=None, timeout=90):
     require(proc.returncode == 0, f"{args[0]} command failed (code {proc.returncode}). Review sanitized local diagnostics; do not retry blindly.")
     return proc.stdout
 
-def aws(cfg, *args, timeout=90, json_result=True):
-    raw = run(["aws", "--profile", cfg["profile"], "--region", cfg["region"], "--no-cli-pager", "--output", "json", *args], config=cfg, timeout=timeout)
+def aws(cfg, *args, timeout=90, json_result=True, region=None):
+    # region overrides cfg["region"] only for this call; needed for APIs with a fixed
+    # endpoint region (e.g. Pricing API is us-east-1/ap-south-1 only, regardless of the
+    # region whose prices are being queried).
+    raw = run(["aws", "--profile", cfg["profile"], "--region", region or cfg["region"], "--no-cli-pager", "--output", "json", *args], config=cfg, timeout=timeout)
     return json.loads(raw) if json_result and raw.strip() else ({} if json_result else raw)
 
 def identity(cfg):
@@ -129,9 +326,34 @@ class Project:
         # No arbitrary command output, credentials or secret values.
         path=self.p("audit.jsonl")
         require(not path.is_symlink(), "Unsafe audit symlink.")
-        with path.open("a",encoding="utf-8") as f: f.write(json.dumps({"at":now().isoformat(),"event":event,**kw})+"\n")
+        prev=""
+        if path.is_file():
+            lines=[l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            if lines:
+                try: prev=json.loads(lines[-1]).get("hash","")
+                except ValueError: prev=""
+        entry={"at":now().isoformat(),"event":event,**kw,"prev":prev}
+        entry["hash"]=fingerprint(entry)
+        with path.open("a",encoding="utf-8") as f: f.write(json.dumps(entry,sort_keys=True)+"\n")
     def stage(self,n, **kw):
         self.save("state.json",{"stage":n,"at":now().isoformat(),**kw}); self.log(n,**kw)
+
+def verify_audit_chain(p):
+    # Local tamper-evidence only: detects edits/reordering of audit.jsonl, not a substitute for a remote/immutable sink.
+    path=p.p("audit.jsonl")
+    if not path.is_file(): return {"entries":0,"intact":True}
+    prev=""; n=0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip(): continue
+        n+=1
+        try:
+            entry=json.loads(line)
+            claimed=entry["hash"]; check={k:v for k,v in entry.items() if k!="hash"}
+            ok=entry.get("prev")==prev and fingerprint(check)==claimed
+        except (ValueError,KeyError): ok=False
+        if not ok: return {"entries":n,"intact":False,"broken_at":n}
+        prev=claimed
+    return {"entries":n,"intact":True}
 
 def inspect(root):
     found=[]; frameworks=set(); databases=set(); env_names=set(); count=0; truncated=False
@@ -199,6 +421,29 @@ def plan_object(cfg, info, args):
         require(not info["scan_truncated"], "Discovery incomplete; inspect manually.")
         require(not(set(info["frameworks"]) & {"Next.js","FastAPI","Django","Flask","Express","NestJS","Java","Go","PHP","Ruby","Rust","Serverless","Docker","TensorFlow","PyTorch"}) and not info["database_hints"], "Static automatic pattern refused: detected runtime/database. Use guided planning or independently isolate static frontend.")
         require(set(info["frameworks"]) & {"HTML","React","Vite","Vue","Angular"}, "Static output not detected.")
+    if args.pattern=="ecs":
+        require(cfg["mode"]=="new", "Existing infrastructure: guided only, no automatic adoption.")
+        require(not info["scan_truncated"], "Discovery incomplete; inspect manually.")
+        require(bool(set(info["frameworks"]) & {"Docker","Next.js","FastAPI","Django","Flask","Express","NestJS","Java","Go","PHP","Ruby","Rust"}),
+                "ECS pattern refused: no containerizable server runtime or Dockerfile detected.")
+    if args.pattern=="ec2":
+        require(cfg["mode"]=="new", "Existing infrastructure: guided only, no automatic adoption.")
+        require(not info["scan_truncated"], "Discovery incomplete; inspect manually.")
+        require(bool(set(info["frameworks"]) & {"Docker","Next.js","FastAPI","Django","Flask","Express","NestJS","Java","Go","PHP","Ruby","Rust"}),
+                "EC2 pattern refused: no server runtime detected; a purely static site should use the static pattern instead.")
+    if args.pattern=="lightsail":
+        require(cfg["mode"]=="new", "Existing infrastructure: guided only, no automatic adoption.")
+        require(not info["scan_truncated"], "Discovery incomplete; inspect manually.")
+        require(bool(set(info["frameworks"]) & {"Docker","Next.js","FastAPI","Django","Flask","Express","NestJS","Java","Go","PHP","Ruby","Rust"}),
+                "Lightsail pattern refused: no server runtime detected; a purely static site should use the static pattern instead.")
+    if args.pattern=="amplify":
+        require(cfg["mode"]=="new", "Existing infrastructure: guided only, no automatic adoption.")
+        require(not info["scan_truncated"], "Discovery incomplete; inspect manually.")
+        require(bool(set(info["frameworks"]) & {"Next.js","HTML","React","Vue","Angular","Vite"}),
+                "Amplify pattern refused: no supported frontend framework detected.")
+    if args.pattern in ("dynamodb","rds-postgres","lambda","mongodb-atlas","bedrock-access","eks"):
+        require(cfg["mode"]=="new", "Existing infrastructure: guided only, no automatic adoption.")
+        require(not info["scan_truncated"], "Discovery incomplete; inspect manually.")
     return {"config_fingerprint":fingerprint(cfg),"pattern":args.pattern,"recommendations":recommendation(info),
             "inspection":info,"cost":{"estimate_usd":args.estimate,"limit_usd":cfg["monthly_limit"],"priced_on":args.priced_on,"source":args.source,"assumptions":args.assumptions,"warning":"Planning estimate, not a cap or verified bill."},"created":now().isoformat()}
 
@@ -208,32 +453,38 @@ def assert_plan(proj,cfg):
     try: age=(now().date()-dt.date.fromisoformat(plan["cost"]["priced_on"])).days
     except ValueError: raise Refusal("Invalid pricing date.")
     require(0<=age<=30 and 0<=plan["cost"]["estimate_usd"]<=cfg["monthly_limit"],"Cost evidence expired or above limit.")
-    require(plan["pattern"]=="static" and cfg["mode"]=="new","No executable path for this plan.")
+    require(plan["pattern"] in EXECUTABLE_PATTERNS and cfg["mode"]=="new","No executable path for this plan.")
     return plan
 
-def template_files(tf):
+def pattern_spec(pattern):
+    require(pattern in PATTERNS,"Unknown deployment pattern.")
+    return PATTERNS[pattern]
+
+def template_files(pattern,tf):
+    spec=pattern_spec(pattern)
     require(tf.is_dir() and not tf.is_symlink(), "Prepare Terraform first.")
     # Include .terraform.lock.hcl and every root config/variable file; disallow unexpected config from agents.
     files={}
     for p in sorted(tf.iterdir()):
         if p.name.endswith((".tf",".tf.json",".tfvars",".tfvars.json",".hcl")):
             require(p.is_file() and not p.is_symlink(),"Unsafe Terraform file.")
-            require(p.name in {"main.tf","backend.tf","values.auto.tfvars.json",".terraform.lock.hcl"},"Unexpected Terraform configuration file.")
+            require(p.name in spec["files"],"Unexpected Terraform configuration file.")
             files[p.name]=filehash(p)
-    require(files.get("main.tf")==filehash(ASSETS/"terraform/static/main.tf"),"Template modified; require administrator review outside V1.")
+    require(files.get("main.tf")==filehash(spec["template"]),"Template modified; require administrator review outside V1.")
     return files
 
 def tf_run(proj,cfg,*args,timeout=600):
     return run(["terraform","-chdir="+str(proj.tf),*args],config=cfg,timeout=timeout)
 
-def check_changes(doc):
+def check_changes(doc,allowed_types=None):
+    types=allowed_types if allowed_types is not None else set().union(*(spec["types"] for spec in PATTERNS.values()))
     allowed=[]
     for entry in doc.get("resource_changes",[]):
         actions=entry.get("change",{}).get("actions",[])
         if entry.get("mode")=="data":
             require(actions in (["read"],["no-op"]),"Unexpected data action.")
             continue
-        require(entry.get("mode")=="managed" and entry.get("type") in TYPES and actions in (["create"],["no-op"]),"Plan contains unsupported change; no deletion, replacement or update allowed.")
+        require(entry.get("mode")=="managed" and entry.get("type") in types and actions in (["create"],["no-op"]),"Plan contains unsupported change; no deletion, replacement or update allowed.")
         if actions==["create"]: allowed.append(entry["address"])
     require(bool(allowed),"No new resource creation; existing or already applied. Reconcile first.")
     return sorted(allowed)
@@ -260,41 +511,59 @@ def verify_state_bucket(cfg):
     require(loc==cfg["region"],"State bucket must be in configured region.")
     # Admin must independently audit key access and bucket policy.
 
-def prepare_static(p,cfg,spa):
+def prepare_infra(pattern,p,cfg,**opts):
+    spec=pattern_spec(pattern)
     assert_plan(p,cfg); require(not p.tf.exists(),"Terraform directory already exists; inspect/reconcile, do not overwrite.")
     require(cfg["environment"]=="development" or cfg.get("state_bucket"),"Staging/production require administrator-provisioned encrypted remote state bucket.")
-    bucket=f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
-    require(BUCKET.fullmatch(bucket),"Generated bucket name invalid; use shorter project name.")
+    name=spec["resource_name"](cfg)
+    require(BUCKET.fullmatch(name),"Generated resource name invalid; use shorter project name.")
     p.tf.mkdir(parents=True)
-    shutil.copyfile(ASSETS/"terraform/static/main.tf",p.tf/"main.tf")
-    write_json(p.tf/"values.auto.tfvars.json",{"account_id":cfg["account_id"],"region":cfg["region"],"project":cfg["name"],"environment":cfg["environment"],"bucket_name":bucket,"spa":spa})
+    shutil.copyfile(spec["template"],p.tf/"main.tf")
+    values=spec["fixed_vars"](cfg,name)
+    for key,(cast,typ) in spec.get("required_vars",{}).items():
+        require(key in opts and opts[key] not in (None,"",[]),f"Missing required input: {key}.")
+        values[key]=cast(opts[key]); require(type(values[key]) is typ,f"Invalid input: {key}.")
+    for key,(cast,typ,default) in spec.get("opt_vars",{}).items():
+        values[key]=cast(opts.get(key,default)); require(type(values[key]) is typ,f"Invalid input: {key}.")
+    write_json(p.tf/"values.auto.tfvars.json",values)
     if cfg.get("state_bucket"):
         # State bucket must already exist, restricted, encrypted and versioned, in target region/account.
         (p.tf/"backend.tf").write_text(backend_text(cfg),encoding="utf-8")
-    p.stage("STATIC_PREPARED",bucket=bucket)
-    return {"terraform_directory":str(p.tf),"bucket":bucket,"state":"remote" if cfg.get("state_bucket") else "local sandbox only"}
+    p.stage(f"{pattern.upper()}_PREPARED",resource_name=name,pattern=pattern)
+    return {"terraform_directory":str(p.tf),"bucket":name,"resource_name":name,"state":"remote" if cfg.get("state_bucket") else "local sandbox only"}
 
-def verify_tf_inputs(p,cfg):
-    files=template_files(p.tf)
+def prepare_static(p,cfg,spa):
+    return prepare_infra("static",p,cfg,spa=spa)
+
+def verify_infra_inputs(pattern,p,cfg):
+    spec=pattern_spec(pattern)
+    files=template_files(pattern,p.tf)
     v=read_json(p.tf/"values.auto.tfvars.json")
-    expected={"account_id":cfg["account_id"],"region":cfg["region"],"project":cfg["name"],"environment":cfg["environment"],"bucket_name":f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"}
-    require(all(v.get(k)==val for k,val in expected.items()) and set(v)==set(expected)|{"spa"} and type(v["spa"]) is bool,"Terraform variables do not match project.")
+    name=spec["resource_name"](cfg)
+    expected=spec["fixed_vars"](cfg,name)
+    required=spec.get("required_vars",{}); optional=spec.get("opt_vars",{})
+    require(all(v.get(k)==val for k,val in expected.items()) and set(v)==set(expected)|set(required)|set(optional),"Terraform variables do not match project.")
+    require(all(type(v[k]) is t for k,(_,t) in required.items()),"Terraform variables do not match project.")
+    require(all(type(v[k]) is t for k,(_,t,_d) in optional.items()),"Terraform variables do not match project.")
     backend=p.tf/"backend.tf"
     require(backend.exists()==bool(cfg.get("state_bucket")),"Backend configuration mismatch.")
     if backend.exists():
         require(backend.read_text(encoding="utf-8")==backend_text(cfg),"Unexpected backend configuration.")
     return files
 
+def verify_tf_inputs(p,cfg):
+    return verify_infra_inputs("static",p,cfg)
+
 def prepare_tf_plan(p,cfg):
-    plan=assert_plan(p,cfg); ident=identity(cfg); verify_tf_inputs(p,cfg)
+    plan=assert_plan(p,cfg); ident=identity(cfg); pattern=plan["pattern"]; verify_infra_inputs(pattern,p,cfg)
     verify_state_bucket(cfg)
     tf_run(p,cfg,"init","-input=false","-no-color")
     tf_run(p,cfg,"validate","-no-color")
     tf_run(p,cfg,"plan","-input=false","-no-color","-out=approved.tfplan")
     filehash(p.tf/"approved.tfplan")
     doc=json.loads(tf_run(p,cfg,"show","-json","approved.tfplan"))
-    changes=check_changes(doc)
-    record={"kind":"infra","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),"files":verify_tf_inputs(p,cfg),"plan_file_sha256":filehash(p.tf/"approved.tfplan"),"changes":changes,"cost":plan["cost"],"created":now().isoformat()}
+    changes=check_changes(doc,pattern_spec(pattern)["types"])
+    record={"kind":"infra","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),"files":verify_infra_inputs(pattern,p,cfg),"plan_file_sha256":filehash(p.tf/"approved.tfplan"),"changes":changes,"cost":plan["cost"],"created":now().isoformat()}
     p.save("infra-review.json",record); p.stage("INFRA_REVIEW_READY")
     return {"review":record,"fingerprint":fingerprint(record),"warning":"Inspect full plan in trusted terminal; local record is not authorization."}
 
@@ -304,7 +573,7 @@ def safe_relative(p,root):
     require(not re.search(r"(?i)(?:^|/)(?:credentials|secrets?)(?:[./]|$)|\.(?:pem|key|p12|tfstate|tfplan|sqlite|db|map)$",rel),"Potential sensitive artifact rejected.")
     return rel
 
-def manifest(root):
+def manifest(root,required_entry="index.html"):
     require(root.is_dir() and not root.is_symlink(),"Invalid artifact root.")
     entries={}; total=0
     for d,dirs,files in os.walk(root,followlinks=False):
@@ -316,7 +585,10 @@ def manifest(root):
             require(size<=25*1024*1024 and total<=250*1024*1024 and len(entries)<5000,"Artifact exceeds V1 size limits.")
             data=path.read_bytes(); require(not PROTECTED.search(data),"Possible credential/private key in artifact; review and rebuild.")
             entries[rel]={"sha256":digest(data),"size":size}
-    require("index.html" in entries and entries["index.html"]["size"]>0,"Artifact must contain nonempty index.html.")
+    if required_entry:
+        require(required_entry in entries and entries[required_entry]["size"]>0,f"Artifact must contain nonempty {required_entry}.")
+    else:
+        require(bool(entries),"Artifact must contain at least one file.")
     return dict(sorted(entries.items()))
 
 def artifact_path(p,value):
@@ -330,7 +602,7 @@ def artifact_path(p,value):
     require(target.is_relative_to(p.root) and target!=p.root and not target.is_relative_to(p.dir),"Use a dedicated build-output directory inside project, not its root or .adie.")
     return target
 
-def verify_inventory(p,cfg):
+def verify_static_inventory(p,cfg):
     inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
     b=inv["bucket"]; d=inv["distribution_id"]
     require(b==f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}" and re.fullmatch(r"[A-Z0-9]{5,25}",d),"Unexpected resource identifiers.")
@@ -349,7 +621,7 @@ def verify_inventory(p,cfg):
     require(dc.get("Enabled") is True and dist.get("Status")=="Deployed","CloudFront not ready.")
     return inv
 
-def prepare_release(p,cfg,artifact):
+def prepare_static_release(p,cfg,artifact):
     plan=assert_plan(p,cfg); ident=identity(cfg); inv=verify_inventory(p,cfg); path=artifact_path(p,artifact)
     files=manifest(path)
     record={"kind":"release","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),"inventory":fingerprint(inv),"artifact":path.relative_to(p.root).as_posix(),"files":files,"cost":plan["cost"],"created":now().isoformat()}
@@ -379,42 +651,479 @@ def checked_review(p,cfg,kind):
 def consume(p,kind):
     p.p(kind+"-approval.json").unlink(); p.log("APPROVAL_CONSUMED",kind=kind)
 
+def stop_ecs(p,cfg,inv):
+    svc=(aws(cfg,"ecs","describe-services","--cluster",inv["cluster_name"],"--services",inv["service_name"]).get("services") or [{}])[0]
+    current=svc.get("desiredCount")
+    require(isinstance(current,int),"Could not read current desired count.")
+    p.save("lifecycle-state.json",{"pattern":"ecs","desired_count":current})
+    aws(cfg,"ecs","update-service","--cluster",inv["cluster_name"],"--service",inv["service_name"],"--desired-count","0")
+    return {"stopped":inv["service_name"],"previous_desired_count":current}
+
+def start_ecs(p,cfg,inv):
+    require(p.p("lifecycle-state.json").is_file(),"No stop record found; nothing to restart.")
+    state=p.get("lifecycle-state.json")
+    require(state.get("pattern")=="ecs","Stop record does not match this pattern.")
+    n=state["desired_count"]
+    aws(cfg,"ecs","update-service","--cluster",inv["cluster_name"],"--service",inv["service_name"],"--desired-count",str(n))
+    p.p("lifecycle-state.json").unlink()
+    return {"started":inv["service_name"],"restored_desired_count":n}
+
+def stop_rds_postgres(p,cfg,inv):
+    aws(cfg,"rds","stop-db-instance","--db-instance-identifier",inv["db_instance_identifier"])
+    return {"stopping":inv["db_instance_identifier"],
+            "warning":"AWS automatically restarts a stopped RDS instance after approximately 7 days."}
+
+def start_rds_postgres(p,cfg,inv):
+    aws(cfg,"rds","start-db-instance","--db-instance-identifier",inv["db_instance_identifier"])
+    return {"starting":inv["db_instance_identifier"]}
+
+def backup_rds_postgres(p,cfg,inv):
+    snap=f"{inv['db_instance_identifier']}-{now().strftime('%Y%m%dt%H%M%Sz')}"
+    result=aws(cfg,"rds","create-db-snapshot","--db-instance-identifier",inv["db_instance_identifier"],"--db-snapshot-identifier",snap).get("DBSnapshot",{})
+    return {"snapshot_id":result.get("DBSnapshotIdentifier",snap),"status":result.get("Status")}
+
+def stop_ec2(p,cfg,inv):
+    aws(cfg,"ec2","stop-instances","--instance-ids",inv["instance_id"])
+    return {"stopping":inv["instance_id"]}
+
+def start_ec2(p,cfg,inv):
+    aws(cfg,"ec2","start-instances","--instance-ids",inv["instance_id"])
+    return {"starting":inv["instance_id"]}
+
+def backup_ec2(p,cfg,inv):
+    name=f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}-{now().strftime('%Y%m%dt%H%M%Sz')}"
+    result=aws(cfg,"ec2","create-image","--instance-id",inv["instance_id"],"--name",name,"--no-reboot")
+    return {"image_id":result.get("ImageId"),"name":name,
+            "warning":"Created with --no-reboot for availability; stop the instance first for a guaranteed filesystem-consistent image."}
+
+def stop_lightsail(p,cfg,inv):
+    aws(cfg,"lightsail","stop-instance","--instance-name",inv["instance_name"])
+    return {"stopping":inv["instance_name"]}
+
+def start_lightsail(p,cfg,inv):
+    aws(cfg,"lightsail","start-instance","--instance-name",inv["instance_name"])
+    return {"starting":inv["instance_name"]}
+
+def backup_lightsail(p,cfg,inv):
+    snap=f"{inv['instance_name']}-{now().strftime('%Y%m%dt%H%M%Sz')}"
+    aws(cfg,"lightsail","create-instance-snapshot","--instance-name",inv["instance_name"],"--instance-snapshot-name",snap)
+    return {"snapshot_name":snap}
+
+# Only these four patterns have a well-defined, reversible stop/start (and where applicable
+# backup) lifecycle at v1. Lambda/DynamoDB/static/Amplify/GitHub-OIDC/MongoDB Atlas/Bedrock-access/
+# EKS have no equivalent "pause the running resource" operation worth automating yet; destroy
+# stays guided-only everywhere per the project's existing no-automatic-destroy invariant.
+LIFECYCLE_ADAPTERS = {
+    "ecs": {"stop": stop_ecs, "start": start_ecs},
+    "rds-postgres": {"stop": stop_rds_postgres, "start": start_rds_postgres, "backup": backup_rds_postgres},
+    "ec2": {"stop": stop_ec2, "start": start_ec2, "backup": backup_ec2},
+    "lightsail": {"stop": stop_lightsail, "start": start_lightsail, "backup": backup_lightsail},
+}
+
+def prepare_lifecycle(action,p,cfg):
+    plan=assert_plan(p,cfg); pattern=current_pattern(p)
+    require(pattern in LIFECYCLE_ADAPTERS and action in LIFECYCLE_ADAPTERS[pattern],
+            f"No {action} lifecycle action implemented for pattern {pattern!r}.")
+    ident=identity(cfg); inv=verify_inventory(p,cfg)
+    record={"kind":action,"identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),
+            "inventory":fingerprint(inv),"pattern":pattern,"cost":plan["cost"],"created":now().isoformat()}
+    p.save(action+"-review.json",record); p.stage(action.upper()+"_REVIEW_READY")
+    return {"review":record,"fingerprint":fingerprint(record)}
+
+LIFECYCLE_PROGRESS_STAGE = {"stop": "STOPPING", "start": "STARTING", "backup": "BACKING_UP"}
+LIFECYCLE_DONE_STAGE = {"stop": "STOPPED", "start": "STARTED", "backup": "BACKED_UP"}
+
+def run_lifecycle(action,p,cfg):
+    r=checked_review(p,cfg,action); inv=verify_inventory(p,cfg)
+    require(r["inventory"]==fingerprint(inv),"Inventory changed.")
+    pattern=r["pattern"]; require(pattern==current_pattern(p),"Plan pattern changed.")
+    consume(p,action); p.stage(LIFECYCLE_PROGRESS_STAGE[action])
+    try:
+        result=LIFECYCLE_ADAPTERS[pattern][action](p,cfg,inv)
+        p.stage(LIFECYCLE_DONE_STAGE[action])
+        return result
+    except Exception:
+        p.stage(action.upper()+"_RECONCILE_REQUIRED"); raise
+
 def provision(p,cfg):
     r=checked_review(p,cfg,"infra"); verify_state_bucket(cfg)
-    require(r["files"]==verify_tf_inputs(p,cfg) and r["plan_file_sha256"]==filehash(p.tf/"approved.tfplan"),"Terraform files or binary plan changed.")
-    require(check_changes(json.loads(tf_run(p,cfg,"show","-json","approved.tfplan")))==r["changes"],"Plan review changed.")
+    pattern=p.get("plan.json")["pattern"]; spec=pattern_spec(pattern)
+    require(r["files"]==verify_infra_inputs(pattern,p,cfg) and r["plan_file_sha256"]==filehash(p.tf/"approved.tfplan"),"Terraform files or binary plan changed.")
+    require(check_changes(json.loads(tf_run(p,cfg,"show","-json","approved.tfplan")),spec["types"])==r["changes"],"Plan review changed.")
     consume(p,"infra"); p.stage("PROVISIONING")
     try:
         tf_run(p,cfg,"apply","-input=false","-no-color","approved.tfplan",timeout=2400)
         o=json.loads(tf_run(p,cfg,"output","-json"))
-        inv={"config":fingerprint(cfg),**{k:o[k]["value"] for k in ("bucket","distribution_id","domain")}}
+        inv={"config":fingerprint(cfg),**{k:o[k]["value"] for k in spec["outputs"]}}
         p.save("inventory.json",inv); verify_inventory(p,cfg); p.stage("PROVISIONED")
         return inv
     except Exception:
         p.stage("PROVISION_RECONCILE_REQUIRED"); raise
 
-def deploy(p,cfg):
+def append_jsonl(path,obj):
+    require(not path.is_symlink(),"Unsafe history symlink.")
+    with path.open("a",encoding="utf-8") as f: f.write(json.dumps(obj,sort_keys=True)+"\n")
+
+def read_jsonl(path):
+    if not path.is_file(): return []
+    require(not path.is_symlink(),"Unsafe history symlink.")
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+def deploy_static(p,cfg):
     r=checked_review(p,cfg,"release"); inv=verify_inventory(p,cfg)
     require(r["inventory"]==fingerprint(inv),"Inventory changed.")
     path=artifact_path(p,r["artifact"]); require(manifest(path)==r["files"],"Artifact changed; prepare and approve again.")
     consume(p,"release"); p.stage("PUBLISHING")
     try:
         ordered=sorted(r["files"],key=lambda k:(k=="index.html",k))
+        versions={}
         for key in ordered:
             source=path/key; require(not source.is_symlink() and filehash(source)==r["files"][key]["sha256"],"Artifact changed during publication.")
             data=source.read_bytes(); require(digest(data)==r["files"][key]["sha256"],"Artifact changed during read.")
             with tempfile.TemporaryDirectory(prefix="adie-upload-") as staging:
                 snapshot=Path(staging)/"payload"; snapshot.write_bytes(data)
-                aws(cfg,"s3api","put-object","--bucket",inv["bucket"],"--key",key,"--body",str(snapshot),"--expected-bucket-owner",cfg["account_id"],"--content-type",mimetypes.guess_type(key)[0] or "application/octet-stream","--cache-control","no-cache",timeout=120)
+                put=aws(cfg,"s3api","put-object","--bucket",inv["bucket"],"--key",key,"--body",str(snapshot),"--expected-bucket-owner",cfg["account_id"],"--content-type",mimetypes.guess_type(key)[0] or "application/octet-stream","--cache-control","no-cache",timeout=120)
+                vid=put.get("VersionId"); require(isinstance(vid,str) and bool(vid),"Bucket versioning required: put-object response had no VersionId.")
+                versions[key]=vid
         invalidation=aws(cfg,"cloudfront","create-invalidation","--distribution-id",inv["distribution_id"],"--paths","/*")
         iid=invalidation["Invalidation"]["Id"]; aws(cfg,"cloudfront","wait","invalidation-completed","--distribution-id",inv["distribution_id"],"--id",iid,timeout=900)
         url="https://"+inv["domain"]+"/"
         with urllib.request.urlopen(url,timeout=25) as response:
             require(response.status==200 and response.geturl()==url and digest(response.read(25*1024*1024+1))==r["files"]["index.html"]["sha256"],"HTTPS content verification failed.")
+        append_jsonl(p.p("releases.jsonl"),{"at":now().isoformat(),"config":fingerprint(cfg),"inventory":fingerprint(inv),"artifact":r["artifact"],
+                                             "files":{k:{**v,"version_id":versions[k]} for k,v in r["files"].items()}})
         p.stage("VERIFIED_INDEX",url=url,invalidation=iid)
         return {"url":url,"verified":"HTTPS index bytes match approved build; manual browser/routes/assets tests still required.","invalidation":iid}
     except Exception:
         p.stage("RELEASE_RECONCILE_REQUIRED"); raise
+
+def prepare_static_rollback(p,cfg):
+    plan=assert_plan(p,cfg); ident=identity(cfg); inv=verify_inventory(p,cfg)
+    history=[h for h in read_jsonl(p.p("releases.jsonl")) if h.get("config")==fingerprint(cfg) and h.get("inventory")==fingerprint(inv)]
+    require(len(history)>=2,"No prior verified release available to roll back to.")
+    current,target=history[-1],history[-2]
+    require(current["files"]!=target["files"],"Target release is identical to current; nothing to roll back.")
+    record={"kind":"rollback","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),"inventory":fingerprint(inv),
+            "from":current["at"],"to":target["at"],"files":target["files"],"created":now().isoformat()}
+    p.save("rollback-review.json",record); p.stage("ROLLBACK_REVIEW_READY")
+    return {"review":record,"fingerprint":fingerprint(record),"warning":"Restores a prior published S3 object version per key and invalidates cache; review before approval."}
+
+def rollback_static(p,cfg):
+    r=checked_review(p,cfg,"rollback"); inv=verify_inventory(p,cfg)
+    require(r["inventory"]==fingerprint(inv),"Inventory changed.")
+    consume(p,"rollback"); p.stage("ROLLING_BACK")
+    try:
+        ordered=sorted(r["files"],key=lambda k:(k=="index.html",k))
+        for key in ordered:
+            meta=r["files"][key]
+            aws(cfg,"s3api","copy-object","--bucket",inv["bucket"],"--key",key,
+                "--copy-source",f"{inv['bucket']}/{key}?versionId={meta['version_id']}","--expected-bucket-owner",cfg["account_id"],timeout=120)
+        invalidation=aws(cfg,"cloudfront","create-invalidation","--distribution-id",inv["distribution_id"],"--paths","/*")
+        iid=invalidation["Invalidation"]["Id"]; aws(cfg,"cloudfront","wait","invalidation-completed","--distribution-id",inv["distribution_id"],"--id",iid,timeout=900)
+        url="https://"+inv["domain"]+"/"
+        with urllib.request.urlopen(url,timeout=25) as response:
+            require(response.status==200 and response.geturl()==url and digest(response.read(25*1024*1024+1))==r["files"]["index.html"]["sha256"],"HTTPS content verification failed after rollback.")
+        append_jsonl(p.p("releases.jsonl"),{"at":now().isoformat(),"config":r["config"],"inventory":r["inventory"],"artifact":"rollback-to:"+r["to"],"files":r["files"]})
+        p.stage("VERIFIED_INDEX",url=url,invalidation=iid,rollback_to=r["to"])
+        return {"url":url,"verified":"HTTPS index bytes match restored version; manual browser/routes/assets tests still required.","invalidation":iid,"restored_to":r["to"]}
+    except Exception:
+        p.stage("ROLLBACK_RECONCILE_REQUIRED"); raise
+
+def verify_ecs_inventory(p,cfg):
+    inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
+    name=f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
+    require(inv["cluster_name"]==name and inv["service_name"]==name and inv["ecr_repository_name"]==name,"Unexpected resource identifiers.")
+    cluster=(aws(cfg,"ecs","describe-clusters","--clusters",name,"--include","TAGS").get("clusters") or [{}])[0]
+    require(cluster.get("clusterArn","").endswith(f":cluster/{name}") and f":{cfg['account_id']}:" in cluster.get("clusterArn",""),"Cluster account mismatch.")
+    tags={t["key"]:t["value"] for t in cluster.get("tags",[])}
+    require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"Cluster tags mismatch.")
+    require(cluster.get("status")=="ACTIVE","ECS cluster not active.")
+    svc=(aws(cfg,"ecs","describe-services","--cluster",name,"--services",name).get("services") or [{}])[0]
+    require(svc.get("status")=="ACTIVE" and svc.get("clusterArn")==cluster.get("clusterArn"),"ECS service not active or wrong cluster.")
+    lb=(aws(cfg,"elbv2","describe-load-balancers","--load-balancer-arns",inv["alb_arn"]).get("LoadBalancers") or [{}])[0]
+    require(lb.get("DNSName")==inv["alb_dns_name"] and lb.get("State",{}).get("Code")=="active" and lb.get("LoadBalancerArn")==inv["alb_arn"],"ALB not ready or domain mismatch.")
+    return inv
+
+def prepare_release_ecs(p,cfg,artifact):
+    plan=assert_plan(p,cfg); ident=identity(cfg); inv=verify_inventory(p,cfg)
+    require(bool(re.fullmatch(r"sha256:[0-9a-f]{64}",artifact)),"Artifact must be an immutable image digest (sha256:...), not a mutable tag.")
+    images=aws(cfg,"ecr","describe-images","--repository-name",inv["ecr_repository_name"],"--image-ids",f"imageDigest={artifact}").get("imageDetails",[])
+    require(bool(images) and images[0].get("imageDigest")==artifact and images[0].get("repositoryName")==inv["ecr_repository_name"],
+            "Image digest not found in this project's ECR repository; push and scan it first.")
+    record={"kind":"release","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),"inventory":fingerprint(inv),
+            "artifact":artifact,"image_uri":f"{inv['ecr_repository_url']}@{artifact}","created":now().isoformat()}
+    p.save("release-review.json",record); p.stage("RELEASE_REVIEW_READY")
+    return {"review":record,"fingerprint":fingerprint(record),"warning":"Review image provenance and scan findings before approval. Publishing registers a new task definition revision and updates the service."}
+
+def deploy_ecs(p,cfg):
+    r=checked_review(p,cfg,"release"); inv=verify_inventory(p,cfg)
+    require(r["inventory"]==fingerprint(inv),"Inventory changed.")
+    consume(p,"release"); p.stage("DEPLOYING")
+    try:
+        current=aws(cfg,"ecs","describe-task-definition","--task-definition",inv["task_family"])["taskDefinition"]
+        containers=current["containerDefinitions"]
+        require(len(containers)==1,"Unexpected task definition shape; reconcile manually before retrying.")
+        containers[0]["image"]=r["image_uri"]
+        register=aws(cfg,"ecs","register-task-definition","--family",current["family"],
+                     "--container-definitions",json.dumps(containers),
+                     "--execution-role-arn",current["executionRoleArn"],"--task-role-arn",current["taskRoleArn"],
+                     "--network-mode",current["networkMode"],"--requires-compatibilities",*current["requiresCompatibilities"],
+                     "--cpu",str(current["cpu"]),"--memory",str(current["memory"]))
+        new_arn=register["taskDefinition"]["taskDefinitionArn"]
+        aws(cfg,"ecs","update-service","--cluster",inv["cluster_name"],"--service",inv["service_name"],
+            "--task-definition",new_arn,"--force-new-deployment")
+        aws(cfg,"ecs","wait","services-stable","--cluster",inv["cluster_name"],"--services",inv["service_name"],timeout=900)
+        url="http://"+inv["alb_dns_name"]+"/"
+        with urllib.request.urlopen(url,timeout=25) as response:
+            require(response.status==200,"HTTP reachability check failed after deploy.")
+        append_jsonl(p.p("releases.jsonl"),{"at":now().isoformat(),"config":fingerprint(cfg),"inventory":fingerprint(inv),
+                                             "artifact":r["artifact"],"task_definition_arn":new_arn})
+        p.stage("VERIFIED_INDEX",url=url,task_definition=new_arn)
+        return {"url":url,"verified":"ALB reachable over HTTP and service stable at the new task definition revision; manual browser/route tests still required.","task_definition":new_arn}
+    except Exception:
+        p.stage("RELEASE_RECONCILE_REQUIRED"); raise
+
+def prepare_rollback_ecs(p,cfg):
+    plan=assert_plan(p,cfg); ident=identity(cfg); inv=verify_inventory(p,cfg)
+    history=[h for h in read_jsonl(p.p("releases.jsonl")) if h.get("config")==fingerprint(cfg) and h.get("inventory")==fingerprint(inv)]
+    require(len(history)>=2,"No prior verified release available to roll back to.")
+    current,target=history[-1],history[-2]
+    require(current["task_definition_arn"]!=target["task_definition_arn"],"Target release is identical to current; nothing to roll back.")
+    record={"kind":"rollback","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),"inventory":fingerprint(inv),
+            "from":current["at"],"to":target["at"],"task_definition_arn":target["task_definition_arn"],"created":now().isoformat()}
+    p.save("rollback-review.json",record); p.stage("ROLLBACK_REVIEW_READY")
+    return {"review":record,"fingerprint":fingerprint(record),"warning":"Re-points the service at a previous task definition revision; review before approval."}
+
+def rollback_ecs(p,cfg):
+    r=checked_review(p,cfg,"rollback"); inv=verify_inventory(p,cfg)
+    require(r["inventory"]==fingerprint(inv),"Inventory changed.")
+    consume(p,"rollback"); p.stage("ROLLING_BACK")
+    try:
+        aws(cfg,"ecs","update-service","--cluster",inv["cluster_name"],"--service",inv["service_name"],
+            "--task-definition",r["task_definition_arn"],"--force-new-deployment")
+        aws(cfg,"ecs","wait","services-stable","--cluster",inv["cluster_name"],"--services",inv["service_name"],timeout=900)
+        url="http://"+inv["alb_dns_name"]+"/"
+        with urllib.request.urlopen(url,timeout=25) as response:
+            require(response.status==200,"HTTP reachability check failed after rollback.")
+        append_jsonl(p.p("releases.jsonl"),{"at":now().isoformat(),"config":r["config"],"inventory":r["inventory"],
+                                             "artifact":"rollback-to:"+r["to"],"task_definition_arn":r["task_definition_arn"]})
+        p.stage("VERIFIED_INDEX",url=url,rollback_to=r["to"])
+        return {"url":url,"verified":"ALB reachable over HTTP and service stable at the restored task definition revision; manual browser/route tests still required.","restored_to":r["to"]}
+    except Exception:
+        p.stage("ROLLBACK_RECONCILE_REQUIRED"); raise
+
+def verify_lambda_inventory(p,cfg):
+    inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
+    name=f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
+    require(inv["function_name"]==name,"Unexpected resource identifiers.")
+    fn=aws(cfg,"lambda","get-function","--function-name",name)
+    conf=fn.get("Configuration",{})
+    require(conf.get("FunctionArn","").startswith(f"arn:aws:lambda:{cfg['region']}:{cfg['account_id']}:function:{name}"),"Function account/region mismatch.")
+    tags=fn.get("Tags",{})
+    require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"Function tags mismatch.")
+    alias=aws(cfg,"lambda","get-alias","--function-name",name,"--name",inv["alias_name"])
+    require(alias.get("AliasArn")==f"arn:aws:lambda:{cfg['region']}:{cfg['account_id']}:function:{name}:{inv['alias_name']}","Alias mismatch.")
+    api=aws(cfg,"apigatewayv2","get-api","--api-id",inv["api_id"])
+    require(api.get("ApiEndpoint")==inv["api_endpoint"],"API Gateway endpoint mismatch.")
+    return inv
+
+def prepare_release_lambda(p,cfg,artifact):
+    plan=assert_plan(p,cfg); ident=identity(cfg); inv=verify_inventory(p,cfg); path=artifact_path(p,artifact)
+    files=manifest(path,required_entry=None)
+    record={"kind":"release","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),"inventory":fingerprint(inv),
+            "artifact":path.relative_to(p.root).as_posix(),"files":files,"cost":plan["cost"],"created":now().isoformat()}
+    p.save("release-review.json",record); p.stage("RELEASE_REVIEW_READY")
+    return {"review":record,"fingerprint":fingerprint(record),"warning":"Review handler code before approval. Publishing zips this directory, updates the function code and moves the live alias to the new version."}
+
+def deploy_lambda(p,cfg):
+    r=checked_review(p,cfg,"release"); inv=verify_inventory(p,cfg)
+    require(r["inventory"]==fingerprint(inv),"Inventory changed.")
+    path=artifact_path(p,r["artifact"]); require(manifest(path,required_entry=None)==r["files"],"Artifact changed; prepare and approve again.")
+    consume(p,"release"); p.stage("PUBLISHING")
+    try:
+        with tempfile.TemporaryDirectory(prefix="adie-lambda-") as staging:
+            zip_path=Path(staging)/"package.zip"
+            with zipfile.ZipFile(zip_path,"w",zipfile.ZIP_DEFLATED) as zf:
+                for key in sorted(r["files"]):
+                    source=path/key; require(not source.is_symlink() and filehash(source)==r["files"][key]["sha256"],"Artifact changed during publication.")
+                    data=source.read_bytes(); require(digest(data)==r["files"][key]["sha256"],"Artifact changed during read.")
+                    zf.writestr(key,data)
+            update=aws(cfg,"lambda","update-function-code","--function-name",inv["function_name"],"--zip-file",f"fileb://{zip_path}","--publish")
+        new_version=update["Version"]
+        aws(cfg,"lambda","update-alias","--function-name",inv["function_name"],"--name",inv["alias_name"],"--function-version",new_version)
+        with urllib.request.urlopen(inv["api_endpoint"],timeout=25) as response:
+            require(response.status==200,"HTTP reachability check failed after deploy.")
+        append_jsonl(p.p("releases.jsonl"),{"at":now().isoformat(),"config":fingerprint(cfg),"inventory":fingerprint(inv),
+                                             "artifact":r["artifact"],"function_version":new_version})
+        p.stage("VERIFIED_INDEX",url=inv["api_endpoint"],function_version=new_version)
+        return {"url":inv["api_endpoint"],"verified":"API reachable over HTTPS and alias moved to the new function version; manual route tests still required.","function_version":new_version}
+    except Exception:
+        p.stage("RELEASE_RECONCILE_REQUIRED"); raise
+
+def prepare_rollback_lambda(p,cfg):
+    plan=assert_plan(p,cfg); ident=identity(cfg); inv=verify_inventory(p,cfg)
+    history=[h for h in read_jsonl(p.p("releases.jsonl")) if h.get("config")==fingerprint(cfg) and h.get("inventory")==fingerprint(inv)]
+    require(len(history)>=2,"No prior verified release available to roll back to.")
+    current,target=history[-1],history[-2]
+    require(current["function_version"]!=target["function_version"],"Target release is identical to current; nothing to roll back.")
+    record={"kind":"rollback","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),"inventory":fingerprint(inv),
+            "from":current["at"],"to":target["at"],"function_version":target["function_version"],"created":now().isoformat()}
+    p.save("rollback-review.json",record); p.stage("ROLLBACK_REVIEW_READY")
+    return {"review":record,"fingerprint":fingerprint(record),"warning":"Moves the live alias back to a previous function version; review before approval."}
+
+def rollback_lambda(p,cfg):
+    r=checked_review(p,cfg,"rollback"); inv=verify_inventory(p,cfg)
+    require(r["inventory"]==fingerprint(inv),"Inventory changed.")
+    consume(p,"rollback"); p.stage("ROLLING_BACK")
+    try:
+        aws(cfg,"lambda","update-alias","--function-name",inv["function_name"],"--name",inv["alias_name"],"--function-version",r["function_version"])
+        with urllib.request.urlopen(inv["api_endpoint"],timeout=25) as response:
+            require(response.status==200,"HTTP reachability check failed after rollback.")
+        append_jsonl(p.p("releases.jsonl"),{"at":now().isoformat(),"config":r["config"],"inventory":r["inventory"],
+                                             "artifact":"rollback-to:"+r["to"],"function_version":r["function_version"]})
+        p.stage("VERIFIED_INDEX",url=inv["api_endpoint"],rollback_to=r["to"])
+        return {"url":inv["api_endpoint"],"verified":"API reachable over HTTPS and alias restored to the prior function version; manual route tests still required.","restored_to":r["to"]}
+    except Exception:
+        p.stage("ROLLBACK_RECONCILE_REQUIRED"); raise
+
+def verify_dynamodb_inventory(p,cfg):
+    inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
+    name=f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
+    require(inv["table_name"]==name,"Unexpected resource identifiers.")
+    table=aws(cfg,"dynamodb","describe-table","--table-name",name).get("Table",{})
+    arn=table.get("TableArn","")
+    require(arn.endswith(f":table/{name}") and f":{cfg['account_id']}:" in arn,"Table account mismatch.")
+    require(table.get("TableStatus")=="ACTIVE","DynamoDB table not active.")
+    tags={t["Key"]:t["Value"] for t in aws(cfg,"dynamodb","list-tags-of-resource","--resource-arn",arn).get("Tags",[])}
+    require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"Table tags mismatch.")
+    return inv
+
+def verify_rds_postgres_inventory(p,cfg):
+    inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
+    name=f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
+    require(inv["db_instance_identifier"]==name,"Unexpected resource identifiers.")
+    db=(aws(cfg,"rds","describe-db-instances","--db-instance-identifier",name).get("DBInstances") or [{}])[0]
+    arn=db.get("DBInstanceArn","")
+    require(arn.endswith(f":db:{name}") and f":{cfg['account_id']}:" in arn,"DB instance account mismatch.")
+    require(db.get("DBInstanceStatus")=="available","RDS instance not available.")
+    tags={t["Key"]:t["Value"] for t in aws(cfg,"rds","list-tags-for-resource","--resource-name",arn).get("TagList",[])}
+    require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"DB instance tags mismatch.")
+    return inv
+
+def verify_ec2_inventory(p,cfg):
+    inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
+    reservations=aws(cfg,"ec2","describe-instances","--instance-ids",inv["instance_id"]).get("Reservations",[])
+    instance=reservations[0]["Instances"][0] if reservations and reservations[0].get("Instances") else {}
+    require(instance.get("InstanceId")==inv["instance_id"],"Unexpected resource identifiers.")
+    require(instance.get("State",{}).get("Name") in ("running","pending"),"EC2 instance not running.")
+    tags={t["Key"]:t["Value"] for t in instance.get("Tags",[])}
+    require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"Instance tags mismatch.")
+    return inv
+
+def verify_lightsail_inventory(p,cfg):
+    inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
+    name=f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
+    require(inv["instance_name"]==name,"Unexpected resource identifiers.")
+    instance=aws(cfg,"lightsail","get-instance","--instance-name",name).get("instance",{})
+    require(instance.get("arn","").split(":")[4:5]==[cfg["account_id"]],"Instance account mismatch.")
+    require(instance.get("state",{}).get("name") in ("running","pending"),"Lightsail instance not running.")
+    tags={(t.get("key") or t.get("Key")):(t.get("value") if "value" in t else t.get("Value")) for t in instance.get("tags",[])}
+    require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"Instance tags mismatch.")
+    return inv
+
+def verify_amplify_inventory(p,cfg):
+    inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
+    app=aws(cfg,"amplify","get-app","--app-id",inv["app_id"]).get("app",{})
+    require(app.get("appId")==inv["app_id"],"Unexpected resource identifiers.")
+    arn=app.get("appArn") or app.get("arn") or ""
+    require(f":{cfg['account_id']}:" in arn,"App account mismatch.")
+    tags=app.get("tags") or {}
+    require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"App tags mismatch.")
+    return inv
+
+def verify_github_oidc_inventory(p,cfg):
+    inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
+    name=f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
+    require(inv["role_name"]==name,"Unexpected resource identifiers.")
+    role=aws(cfg,"iam","get-role","--role-name",name).get("Role",{})
+    require(role.get("Arn")==inv["role_arn"] and f":{cfg['account_id']}:" in role.get("Arn",""),"Role account mismatch.")
+    tags={t["Key"]:t["Value"] for t in role.get("Tags",[])}
+    require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"Role tags mismatch.")
+    return inv
+
+def verify_mongodb_atlas_inventory(p,cfg):
+    # Local record only: unlike the AWS patterns, there is no verified way here to call the
+    # Atlas Admin API (HTTP Digest Auth) or an installed `atlas` CLI without guessing at syntax
+    # this session could not test. A real live read-back is the top priority to add before this
+    # pattern is used on a real org, same spirit as every other pattern's live verify step.
+    inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
+    return inv
+
+def verify_bedrock_access_inventory(p,cfg):
+    inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
+    policy=aws(cfg,"iam","get-policy","--policy-arn",inv["policy_arn"]).get("Policy",{})
+    require(policy.get("Arn")==inv["policy_arn"] and f":{cfg['account_id']}:" in policy.get("Arn",""),"Policy account mismatch.")
+    tags={t["Key"]:t["Value"] for t in policy.get("Tags",[])}
+    require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"Policy tags mismatch.")
+    return inv
+
+def verify_eks_inventory(p,cfg):
+    inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
+    name=f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
+    require(inv["cluster_name"]==name,"Unexpected resource identifiers.")
+    cluster=aws(cfg,"eks","describe-cluster","--name",name).get("cluster",{})
+    require(cluster.get("arn")==inv["cluster_arn"] and f":{cfg['account_id']}:" in cluster.get("arn",""),"Cluster account mismatch.")
+    require(cluster.get("status")=="ACTIVE","EKS cluster not active.")
+    tags=cluster.get("tags") or {}
+    require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"Cluster tags mismatch.")
+    nodegroup=aws(cfg,"eks","describe-nodegroup","--cluster-name",name,"--nodegroup-name",inv["node_group_name"]).get("nodegroup",{})
+    require(nodegroup.get("status")=="ACTIVE","EKS node group not active.")
+    return inv
+
+# Every executable pattern needs post-provision inventory verification; only some also have a
+# release/deploy/rollback lifecycle (S3 object sync vs. container rollout vs. function-code
+# update - different enough per pattern that forcing one generic function would hide, not
+# remove, the complexity). These are deliberately two separate registries: a pattern can verify
+# its inventory without having a release step (e.g. dynamodb), but never the other way around.
+INVENTORY_VERIFIERS = {
+    "static": verify_static_inventory, "ecs": verify_ecs_inventory, "lambda": verify_lambda_inventory,
+    "dynamodb": verify_dynamodb_inventory, "rds-postgres": verify_rds_postgres_inventory,
+    "ec2": verify_ec2_inventory, "lightsail": verify_lightsail_inventory, "amplify": verify_amplify_inventory,
+    "github-oidc": verify_github_oidc_inventory, "mongodb-atlas": verify_mongodb_atlas_inventory,
+    "bedrock-access": verify_bedrock_access_inventory, "eks": verify_eks_inventory,
+}
+RELEASE_ADAPTERS = {
+    "static": {"prepare_release": prepare_static_release, "deploy": deploy_static,
+               "prepare_rollback": prepare_static_rollback, "rollback": rollback_static},
+    "ecs": {"prepare_release": prepare_release_ecs, "deploy": deploy_ecs,
+            "prepare_rollback": prepare_rollback_ecs, "rollback": rollback_ecs},
+    "lambda": {"prepare_release": prepare_release_lambda, "deploy": deploy_lambda,
+               "prepare_rollback": prepare_rollback_lambda, "rollback": rollback_lambda},
+}
+
+def current_pattern(p):
+    return p.get("plan.json")["pattern"]
+
+def release_adapter(pattern):
+    require(pattern in RELEASE_ADAPTERS,"This pattern has no release/deploy step; infrastructure provisioning is the complete deployment.")
+    return RELEASE_ADAPTERS[pattern]
+
+def verify_inventory(p,cfg):
+    pattern=current_pattern(p)
+    require(pattern in INVENTORY_VERIFIERS,f"No inventory verification implemented for pattern {pattern!r}.")
+    return INVENTORY_VERIFIERS[pattern](p,cfg)
+
+def prepare_release(p,cfg,artifact):
+    return release_adapter(current_pattern(p))["prepare_release"](p,cfg,artifact)
+
+def deploy(p,cfg):
+    return release_adapter(current_pattern(p))["deploy"](p,cfg)
+
+def prepare_rollback(p,cfg):
+    return release_adapter(current_pattern(p))["prepare_rollback"](p,cfg)
+
+def rollback(p,cfg):
+    return release_adapter(current_pattern(p))["rollback"](p,cfg)
 
 def doctor():
     return {"version":VERSION,"python":sys.version.split()[0],"tools":{x:bool(shutil.which(x)) for x in ("aws","terraform","git","gh","docker","node","npm")},"note":"Presence only. Verify versions from trusted installers and authenticate separately."}
@@ -431,7 +1140,82 @@ def report(p):
     result={"version":VERSION}
     for name in ("project","state","plan","inventory","discovery"):
         if p.p(name+".json").exists(): result[name]=p.get(name+".json")
+    history=p.p("releases.jsonl")
+    if history.is_file(): result["release_history_count"]=sum(1 for l in history.read_text(encoding="utf-8").splitlines() if l.strip())
+    result["audit_chain"]=verify_audit_chain(p)
     result["limitations"]="Local records, not live confirmation. Costs are user-supplied estimates. Review GitHub CI, external DNS, backups and browser tests separately."
+    return result
+
+def diagnose_ecs(cfg,inv):
+    svc=(aws(cfg,"ecs","describe-services","--cluster",inv["cluster_name"],"--services",inv["service_name"]).get("services") or [{}])[0]
+    start=now()-dt.timedelta(minutes=60)
+    logs=aws(cfg,"logs","filter-log-events","--log-group-name",inv["log_group_name"],
+             "--start-time",str(int(start.timestamp()*1000)),"--limit","20").get("events",[])
+    return {"status":svc.get("status"),"desired_count":svc.get("desiredCount"),"running_count":svc.get("runningCount"),
+            "pending_count":svc.get("pendingCount"),"recent_events":[e.get("message") for e in (svc.get("events") or [])[:5]],
+            "recent_log_messages":[e.get("message") for e in logs[-20:]]}
+
+def diagnose_lambda(cfg,inv):
+    fn=aws(cfg,"lambda","get-function-configuration","--function-name",inv["function_name"])
+    start=now()-dt.timedelta(minutes=60)
+    logs=aws(cfg,"logs","filter-log-events","--log-group-name",inv["log_group_name"],
+             "--start-time",str(int(start.timestamp()*1000)),"--limit","20").get("events",[])
+    return {"state":fn.get("State"),"last_update_status":fn.get("LastUpdateStatus"),
+            "recent_log_messages":[e.get("message") for e in logs[-20:]]}
+
+def diagnose_rds_postgres(cfg,inv):
+    db=(aws(cfg,"rds","describe-db-instances","--db-instance-identifier",inv["db_instance_identifier"]).get("DBInstances") or [{}])[0]
+    events=aws(cfg,"rds","describe-events","--source-identifier",inv["db_instance_identifier"],
+               "--source-type","db-instance","--duration","1440").get("Events",[])
+    end=now(); start=end-dt.timedelta(minutes=60)
+    cpu=aws(cfg,"cloudwatch","get-metric-statistics","--namespace","AWS/RDS","--metric-name","CPUUtilization",
+            "--dimensions","Name=DBInstanceIdentifier,Value="+inv["db_instance_identifier"],
+            "--start-time",start.isoformat(),"--end-time",end.isoformat(),"--period","300","--statistics","Average").get("Datapoints",[])
+    return {"status":db.get("DBInstanceStatus"),"recent_events":[e.get("Message") for e in events[-10:]],"cpu_utilization_datapoints":cpu}
+
+def diagnose_ec2(cfg,inv):
+    status=(aws(cfg,"ec2","describe-instance-status","--instance-ids",inv["instance_id"],"--include-all-instances").get("InstanceStatuses") or [{}])[0]
+    end=now(); start=end-dt.timedelta(minutes=60)
+    cpu=aws(cfg,"cloudwatch","get-metric-statistics","--namespace","AWS/EC2","--metric-name","CPUUtilization",
+            "--dimensions","Name=InstanceId,Value="+inv["instance_id"],
+            "--start-time",start.isoformat(),"--end-time",end.isoformat(),"--period","300","--statistics","Average").get("Datapoints",[])
+    return {"instance_state":status.get("InstanceState",{}).get("Name"),"system_status":status.get("SystemStatus",{}).get("Status"),
+            "instance_status":status.get("InstanceStatus",{}).get("Status"),"cpu_utilization_datapoints":cpu}
+
+def diagnose_lightsail(cfg,inv):
+    instance=aws(cfg,"lightsail","get-instance","--instance-name",inv["instance_name"]).get("instance",{})
+    end=now(); start=end-dt.timedelta(minutes=60)
+    metric=aws(cfg,"lightsail","get-instance-metric-data","--instance-name",inv["instance_name"],"--metric-name","CPUUtilization",
+               "--period","300","--start-time",str(int(start.timestamp())),"--end-time",str(int(end.timestamp())),
+               "--unit","Percent","--statistics","Average").get("metricData",[])
+    return {"state":instance.get("state",{}).get("name"),"cpu_utilization_datapoints":metric}
+
+def diagnose_eks(cfg,inv):
+    cluster=aws(cfg,"eks","describe-cluster","--name",inv["cluster_name"]).get("cluster",{})
+    nodegroup=aws(cfg,"eks","describe-nodegroup","--cluster-name",inv["cluster_name"],"--nodegroup-name",inv["node_group_name"]).get("nodegroup",{})
+    return {"cluster_status":cluster.get("status"),"cluster_health_issues":cluster.get("health",{}).get("issues",[]),
+            "nodegroup_status":nodegroup.get("status"),"nodegroup_health_issues":nodegroup.get("health",{}).get("issues",[]),
+            "scaling_config":nodegroup.get("scalingConfig",{})}
+
+# Only patterns with a running compute/data resource have meaningful read-only diagnostics at
+# v1 (recent logs/events plus one headline CloudWatch-family metric). Patterns with no running
+# resource to inspect this way (static, dynamodb, github-oidc, mongodb-atlas, bedrock-access,
+# amplify) fall back to the existing guided-only response rather than a fabricated diagnosis.
+DIAGNOSTIC_ADAPTERS = {
+    "ecs": diagnose_ecs, "lambda": diagnose_lambda, "rds-postgres": diagnose_rds_postgres,
+    "ec2": diagnose_ec2, "lightsail": diagnose_lightsail, "eks": diagnose_eks,
+}
+
+def diagnose(p,cfg):
+    guided={"status":"GUIDED_ONLY","task":"diagnose","reference":"references/10-operations.md",
+            "action":"No resource mutation executed. Gather scoped evidence, propose reviewed remediation/admin handoff."}
+    if not (p.p("plan.json").is_file() and p.p("inventory.json").is_file()): return guided
+    pattern=current_pattern(p)
+    if pattern not in DIAGNOSTIC_ADAPTERS: return guided
+    inv=verify_inventory(p,cfg)
+    result=DIAGNOSTIC_ADAPTERS[pattern](cfg,inv)
+    result["pattern"]=pattern; result["warning"]="Read-only snapshot; no resource mutation executed."
+    p.log("DIAGNOSE_READ_ONLY",pattern=pattern)
     return result
 
 def discover(p,c):
@@ -439,6 +1223,102 @@ def discover(p,c):
     res=aws(c,"resourcegroupstaggingapi","get-resources","--tag-filters","Key=ADIEProject,Values="+c["name"],"Key=Environment,Values="+c["environment"])
     info={"identity":ident,"tagged_arns":[x["ResourceARN"] for x in res.get("ResourceTagMappingList",[])],"complete":False,"note":"Tag-based regional discovery is incomplete; untagged, global and unsupported resources need separate review."}
     p.save("discovery.json",info); p.log("READ_ONLY_DISCOVERY"); return info
+
+# Commercial-region "location" names the Pricing API filters require (verified AWS region
+# list); a region missing here refuses rather than guessing a possibly-wrong name.
+PRICING_LOCATIONS = {
+    "us-east-1": "US East (N. Virginia)", "us-east-2": "US East (Ohio)",
+    "us-west-1": "US West (N. California)", "us-west-2": "US West (Oregon)",
+    "af-south-1": "Africa (Cape Town)", "ap-east-1": "Asia Pacific (Hong Kong)",
+    "ap-south-1": "Asia Pacific (Mumbai)", "ap-south-2": "Asia Pacific (Hyderabad)",
+    "ap-northeast-1": "Asia Pacific (Tokyo)", "ap-northeast-2": "Asia Pacific (Seoul)", "ap-northeast-3": "Asia Pacific (Osaka)",
+    "ap-southeast-1": "Asia Pacific (Singapore)", "ap-southeast-2": "Asia Pacific (Sydney)",
+    "ap-southeast-3": "Asia Pacific (Jakarta)", "ap-southeast-4": "Asia Pacific (Melbourne)",
+    "ca-central-1": "Canada (Central)", "eu-central-1": "Europe (Frankfurt)", "eu-central-2": "Europe (Zurich)",
+    "eu-west-1": "Europe (Ireland)", "eu-west-2": "Europe (London)", "eu-west-3": "Europe (Paris)",
+    "eu-north-1": "Europe (Stockholm)", "eu-south-1": "Europe (Milan)", "eu-south-2": "Europe (Spain)",
+    "me-south-1": "Middle East (Bahrain)", "me-central-1": "Middle East (UAE)", "sa-east-1": "South America (Sao Paulo)",
+}
+
+PRICE_WARNING=("Live AWS Price List API reference lookup, not a bill, cap or guarantee. Still record assumptions and "
+               "source per 04-cost.md; verify via https://calculator.aws/ before finalizing a plan.")
+RDS_ENGINE_NAMES={"postgres":"PostgreSQL","mysql":"MySQL","mariadb":"MariaDB"}
+
+def _pricing_entries(raw,unit):
+    found=[]
+    for item in raw.get("PriceList",[]):
+        doc=json.loads(item)
+        for term in doc.get("terms",{}).get("OnDemand",{}).values():
+            for dim in term.get("priceDimensions",{}).values():
+                if dim.get("unit")==unit:
+                    found.append({"price_usd":dim["pricePerUnit"]["USD"],"unit":unit,"description":dim.get("description","")})
+    return found
+
+def price_check(cfg,service,**opts):
+    identity(cfg)
+    require(service in ("s3","ecs-fargate","rds"),
+            "V1 live price lookup supports --service s3, ecs-fargate or rds. AWS Lambda and DynamoDB on-demand "
+            "pricing use filter attribute/value combinations this code could not verify against a confirmed real "
+            "example (unlike these three) - use https://calculator.aws/ for them rather than risk a wrong number.")
+    location=PRICING_LOCATIONS.get(cfg["region"])
+    require(location,"No verified Pricing API location name for this region; use https://calculator.aws/ instead.")
+    if service=="s3":
+        volume_type=opts.get("volume_type","Standard")
+        filters=[{"Type":"TERM_MATCH","Field":"servicecode","Value":"AmazonS3"},
+                  {"Type":"TERM_MATCH","Field":"location","Value":location},
+                  {"Type":"TERM_MATCH","Field":"storageClass","Value":"General Purpose"},
+                  {"Type":"TERM_MATCH","Field":"volumeType","Value":volume_type}]
+        raw=aws(cfg,"pricing","get-products","--service-code","AmazonS3","--filters",json.dumps(filters),"--format-version","aws_v1","--max-results","10",region="us-east-1",timeout=60)
+        found=_pricing_entries(raw,"GB-Mo")
+        require(bool(found),"No matching S3 price found for this region/volume-type; use https://calculator.aws/ instead.")
+        return {"service":"AmazonS3","region":cfg["region"],"location":location,"volume_type":volume_type,"prices":found,"warning":PRICE_WARNING}
+    if service=="ecs-fargate":
+        resource=opts.get("resource","vcpu")
+        require(resource in ("vcpu","memory"),"--resource must be vcpu or memory.")
+        needle,unit=("Fargate-vCPU-Hours","vCPU-Hours") if resource=="vcpu" else ("Fargate-GB-Hours","GB-Hours")
+        filters=[{"Type":"TERM_MATCH","Field":"servicecode","Value":"AmazonECS"},
+                  {"Type":"TERM_MATCH","Field":"location","Value":location},
+                  {"Type":"CONTAINS","Field":"usagetype","Value":needle}]
+        raw=aws(cfg,"pricing","get-products","--service-code","AmazonECS","--filters",json.dumps(filters),"--format-version","aws_v1","--max-results","20",region="us-east-1",timeout=60)
+        found=[e for e in _pricing_entries(raw,unit) if "arm" not in e["description"].lower() and "graviton" not in e["description"].lower()]
+        require(bool(found),"No matching ECS Fargate price found for this region/resource; use https://calculator.aws/ instead.")
+        return {"service":"AmazonECS","resource":resource,"region":cfg["region"],"location":location,"prices":found,"warning":PRICE_WARNING}
+    instance_class=opts.get("instance_class","db.t4g.micro"); engine=opts.get("engine","postgres")
+    engine_name=RDS_ENGINE_NAMES.get(engine)
+    require(engine_name,"--engine must be one of: "+", ".join(RDS_ENGINE_NAMES))
+    filters=[{"Type":"TERM_MATCH","Field":"servicecode","Value":"AmazonRDS"},
+              {"Type":"TERM_MATCH","Field":"location","Value":location},
+              {"Type":"TERM_MATCH","Field":"instanceType","Value":instance_class},
+              {"Type":"TERM_MATCH","Field":"databaseEngine","Value":engine_name},
+              {"Type":"TERM_MATCH","Field":"deploymentOption","Value":"Single-AZ"}]
+    raw=aws(cfg,"pricing","get-products","--service-code","AmazonRDS","--filters",json.dumps(filters),"--format-version","aws_v1","--max-results","10",region="us-east-1",timeout=60)
+    found=_pricing_entries(raw,"Hrs")
+    require(bool(found),"No matching RDS price found for this instance class/engine/region; use https://calculator.aws/ instead.")
+    return {"service":"AmazonRDS","instance_class":instance_class,"engine":engine_name,"region":cfg["region"],"location":location,"prices":found,"warning":PRICE_WARNING}
+
+def compare_environments(p,target_root):
+    # Local record comparison only (e.g. staging vs production): no AWS calls, no
+    # mutation, safe to run anytime. Helps answer "is what's approved here the same
+    # as what's already live over there" for a manual promotion decision - it does not
+    # perform the promotion itself.
+    q=Project(target_root)
+    require(p.p("project.json").exists() and q.p("project.json").exists(),"Both projects must be initialized (run init).")
+    cfg_p=p.config(); cfg_q=q.config()
+    result={"this":{"name":cfg_p["name"],"environment":cfg_p["environment"],"account_id":cfg_p["account_id"],"region":cfg_p["region"]},
+            "target":{"name":cfg_q["name"],"environment":cfg_q["environment"],"account_id":cfg_q["account_id"],"region":cfg_q["region"]}}
+    plan_p=p.get("plan.json") if p.p("plan.json").exists() else None
+    plan_q=q.get("plan.json") if q.p("plan.json").exists() else None
+    result["this_pattern"]=plan_p["pattern"] if plan_p else None
+    result["target_pattern"]=plan_q["pattern"] if plan_q else None
+    result["pattern_match"]=bool(plan_p and plan_q and plan_p["pattern"]==plan_q["pattern"])
+    hist_p=read_jsonl(p.p("releases.jsonl")); hist_q=read_jsonl(q.p("releases.jsonl"))
+    result["this_release_count"]=len(hist_p); result["target_release_count"]=len(hist_q)
+    if hist_p and hist_q:
+        last_p,last_q=hist_p[-1],hist_q[-1]
+        result["this_last_release_at"]=last_p.get("at"); result["target_last_release_at"]=last_q.get("at")
+        result["same_artifact_live"]=last_p.get("artifact")==last_q.get("artifact")
+    result["warning"]="Local record comparison only; does not verify live resource state in either account/region. Different accounts/regions are expected for isolated environments."
+    return result
 
 def github_check(p,c):
     # Only read the known target, not arbitrary remote URLs.
@@ -461,17 +1341,63 @@ def github_template(p,c,a):
     dst=p.p("github-static-review.yml.txt"); dst.write_text(wf,encoding="utf-8")
     return {"review_only":str(dst),"note":"No GitHub settings modified. Administrator must independently configure OIDC role trust and protected environment, review pinned actions, artifact provenance and browser validation. See 06-github.md."}
 
+def iam_template(p,c):
+    # Review-only rendering of the example IAM JSON for this project; creates no IAM resources.
+    inv=verify_inventory(p,c); identity(c)
+    owner,repo=c["repository"].split("/",1)
+    trust=(ASSETS/"github/oidc-trust.example.json").read_text(encoding="utf-8")
+    policy=(ASSETS/"github/release-policy.example.json").read_text(encoding="utf-8")
+    subs={"<ACCOUNT_ID>":c["account_id"],"<OWNER>":owner,"<REPO>":repo,"<ENVIRONMENT>":c["environment"],
+          "<BUCKET>":inv["bucket"],"<DISTRIBUTION_ID>":inv["distribution_id"]}
+    for k,v in subs.items(): trust=trust.replace(k,v); policy=policy.replace(k,v)
+    json.loads(trust); json.loads(policy)  # confirm substitution kept valid JSON
+    trust_path=p.p("iam-oidc-trust-review.json"); trust_path.write_text(trust,encoding="utf-8")
+    policy_path=p.p("iam-release-policy-review.json"); policy_path.write_text(policy,encoding="utf-8")
+    return {"trust_policy":str(trust_path),"release_policy":str(policy_path),
+            "note":"No IAM role, policy or trust relationship created. Administrator must independently create and scope the role, review it, and attach these policies manually. See 06-github.md and SECURITY.md."}
+
 def parser():
     pa=argparse.ArgumentParser(description=__doc__); pa.add_argument("--project",default="."); pa.add_argument("--version",action="version",version=VERSION); sub=pa.add_subparsers(dest="cmd",required=True)
-    for cmd in ("doctor","inspect","discover","github-check","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","stop","start","destroy","logs","update"): sub.add_parser(cmd)
+    for cmd in ("doctor","inspect","discover","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","destroy","logs","update"): sub.add_parser(cmd)
     x=sub.add_parser("init")
     for k in ("name","account","profile","region","repository"): x.add_argument("--"+k,required=True)
     x.add_argument("--environment",choices=["development","staging","production"],required=True); x.add_argument("--mode",choices=["new","existing"],required=True); x.add_argument("--budget",type=float,required=True); x.add_argument("--state-bucket",default="")
-    x=sub.add_parser("plan"); x.add_argument("--pattern",choices=["static","guided"],required=True); x.add_argument("--estimate",type=float,required=True); x.add_argument("--priced-on",required=True); x.add_argument("--source",required=True); x.add_argument("--assumptions",required=True)
+    x=sub.add_parser("plan"); x.add_argument("--pattern",choices=["static","ecs","dynamodb","rds-postgres","lambda","github-oidc","ec2","lightsail","amplify","mongodb-atlas","bedrock-access","eks","guided"],required=True); x.add_argument("--estimate",type=float,required=True); x.add_argument("--priced-on",required=True); x.add_argument("--source",required=True); x.add_argument("--assumptions",required=True)
     x=sub.add_parser("prepare-static"); x.add_argument("--spa",action="store_true")
+    x=sub.add_parser("prepare-ecs")
+    for k in ("vpc-id","public-subnet-ids","private-subnet-ids"): x.add_argument("--"+k,required=True)
+    x.add_argument("--container-port",type=int,default=8080); x.add_argument("--desired-count",type=int,default=1)
+    x=sub.add_parser("prepare-dynamodb"); x.add_argument("--hash-key",required=True); x.add_argument("--hash-key-type",default="S")
+    x.add_argument("--range-key",default=""); x.add_argument("--range-key-type",default="S")
+    x=sub.add_parser("prepare-rds-postgres")
+    for k in ("vpc-id","private-subnet-ids","app-security-group-id","db-name"): x.add_argument("--"+k,required=True)
+    x.add_argument("--engine-version",default="16"); x.add_argument("--instance-class",default="db.t4g.micro"); x.add_argument("--allocated-storage",type=int,default=20)
+    x=sub.add_parser("prepare-lambda")
+    x.add_argument("--runtime",default="python3.13"); x.add_argument("--handler",default="bootstrap.handler")
+    x.add_argument("--memory-size",type=int,default=256); x.add_argument("--timeout",type=int,default=10)
+    x=sub.add_parser("prepare-github-oidc")
+    x.add_argument("--repository",required=True); x.add_argument("--github-environment",required=True); x.add_argument("--policy-file",required=True)
+    x=sub.add_parser("prepare-ec2")
+    x.add_argument("--vpc-id",required=True); x.add_argument("--subnet-id",required=True)
+    x.add_argument("--instance-type",default="t3.micro"); x.add_argument("--root-volume-size",type=int,default=20)
+    x=sub.add_parser("prepare-lightsail")
+    x.add_argument("--bundle-id",default="nano_3_0"); x.add_argument("--blueprint-id",default="amazon_linux_2")
+    x=sub.add_parser("prepare-amplify"); x.add_argument("--platform",default="WEB")
+    x=sub.add_parser("prepare-mongodb-atlas")
+    x.add_argument("--org-id",required=True); x.add_argument("--atlas-region",required=True); x.add_argument("--allowed-cidr",required=True)
+    x.add_argument("--db-username",default="adie_admin"); x.add_argument("--db-name",default="app")
+    x=sub.add_parser("prepare-bedrock-access"); x.add_argument("--model-ids",required=True)
+    x=sub.add_parser("prepare-eks")
+    x.add_argument("--subnet-ids",required=True); x.add_argument("--cluster-endpoint-public-access-cidrs",required=True)
+    x.add_argument("--instance-types",default="t3.medium"); x.add_argument("--desired-size",type=int,default=2)
+    x.add_argument("--min-size",type=int,default=1); x.add_argument("--max-size",type=int,default=3)
+    for cmd in ("prepare-stop","prepare-start","prepare-backup"): sub.add_parser(cmd)
     x=sub.add_parser("prepare-release"); x.add_argument("--artifact",required=True)
-    x=sub.add_parser("approve"); x.add_argument("--kind",choices=["infra","release"],required=True)
+    x=sub.add_parser("approve"); x.add_argument("--kind",choices=["infra","release","rollback","stop","start","backup"],required=True)
     x=sub.add_parser("github-template"); x.add_argument("--role",required=True); x.add_argument("--artifact",required=True)
+    x=sub.add_parser("price-check"); x.add_argument("--service",default="s3"); x.add_argument("--volume-type",default="Standard")
+    x.add_argument("--resource",default="vcpu"); x.add_argument("--instance-class",default="db.t4g.micro"); x.add_argument("--engine",default="postgres")
+    x=sub.add_parser("compare"); x.add_argument("--target",required=True)
     return pa
 
 def main(argv=None):
@@ -493,19 +1419,65 @@ def main(argv=None):
             elif a.cmd=="estimate": result=p.get("plan.json")["cost"]
             elif a.cmd=="prepare-static":
                 with p.lock(): result=prepare_static(p,c,a.spa)
+            elif a.cmd=="prepare-ecs":
+                with p.lock(): result=prepare_infra("ecs",p,c,vpc_id=a.vpc_id,public_subnet_ids=a.public_subnet_ids,
+                                                     private_subnet_ids=a.private_subnet_ids,container_port=a.container_port,desired_count=a.desired_count)
+            elif a.cmd=="prepare-dynamodb":
+                with p.lock(): result=prepare_infra("dynamodb",p,c,hash_key=a.hash_key,hash_key_type=a.hash_key_type,
+                                                     range_key=a.range_key,range_key_type=a.range_key_type)
+            elif a.cmd=="prepare-rds-postgres":
+                with p.lock(): result=prepare_infra("rds-postgres",p,c,vpc_id=a.vpc_id,private_subnet_ids=a.private_subnet_ids,
+                                                     app_security_group_id=a.app_security_group_id,db_name=a.db_name,
+                                                     engine_version=a.engine_version,instance_class=a.instance_class,allocated_storage=a.allocated_storage)
+            elif a.cmd=="prepare-lambda":
+                with p.lock(): result=prepare_infra("lambda",p,c,runtime=a.runtime,handler=a.handler,memory_size=a.memory_size,timeout=a.timeout)
+            elif a.cmd=="prepare-github-oidc":
+                policy_path=Path(a.policy_file); require(policy_path.is_file() and not policy_path.is_symlink(),"--policy-file must be an existing, non-symlink file.")
+                with p.lock(): result=prepare_infra("github-oidc",p,c,repository=a.repository,github_environment=a.github_environment,policy_json=policy_path.read_text(encoding="utf-8"))
+            elif a.cmd=="prepare-ec2":
+                with p.lock(): result=prepare_infra("ec2",p,c,vpc_id=a.vpc_id,subnet_id=a.subnet_id,instance_type=a.instance_type,root_volume_size=a.root_volume_size)
+            elif a.cmd=="prepare-lightsail":
+                with p.lock(): result=prepare_infra("lightsail",p,c,bundle_id=a.bundle_id,blueprint_id=a.blueprint_id)
+            elif a.cmd=="prepare-amplify":
+                with p.lock(): result=prepare_infra("amplify",p,c,platform=a.platform)
+            elif a.cmd=="prepare-mongodb-atlas":
+                with p.lock(): result=prepare_infra("mongodb-atlas",p,c,org_id=a.org_id,atlas_region=a.atlas_region,allowed_cidr=a.allowed_cidr,db_username=a.db_username,db_name=a.db_name)
+            elif a.cmd=="prepare-bedrock-access":
+                with p.lock(): result=prepare_infra("bedrock-access",p,c,model_ids=a.model_ids)
+            elif a.cmd=="prepare-eks":
+                with p.lock(): result=prepare_infra("eks",p,c,subnet_ids=a.subnet_ids,
+                                                     cluster_endpoint_public_access_cidrs=a.cluster_endpoint_public_access_cidrs,
+                                                     instance_types=a.instance_types,desired_size=a.desired_size,min_size=a.min_size,max_size=a.max_size)
             elif a.cmd=="tf-plan":
                 with p.lock(): result=prepare_tf_plan(p,c)
             elif a.cmd=="approve":
                 with p.lock(): result=approve(p,c,a.kind)
             elif a.cmd=="provision":
                 with p.lock(): result=provision(p,c)
+            elif a.cmd in ("prepare-stop","prepare-start","prepare-backup"):
+                with p.lock(): result=prepare_lifecycle(a.cmd.removeprefix("prepare-"),p,c)
+            elif a.cmd in ("stop","start","backup"):
+                pattern=p.get("plan.json").get("pattern") if p.p("plan.json").is_file() else None
+                if pattern in LIFECYCLE_ADAPTERS and a.cmd in LIFECYCLE_ADAPTERS[pattern]:
+                    with p.lock(): result=run_lifecycle(a.cmd,p,c)
+                else:
+                    result={"status":"GUIDED_ONLY","task":a.cmd,"reference":"references/10-operations.md","action":"No resource mutation executed. Gather scoped evidence, propose reviewed remediation/admin handoff."}
             elif a.cmd=="prepare-release":
                 with p.lock(): result=prepare_release(p,c,a.artifact)
             elif a.cmd=="deploy":
                 with p.lock(): result=deploy(p,c)
+            elif a.cmd=="prepare-rollback":
+                with p.lock(): result=prepare_rollback(p,c)
+            elif a.cmd=="rollback":
+                with p.lock(): result=rollback(p,c)
             elif a.cmd=="github-check": result=github_check(p,c)
+            elif a.cmd=="price-check": result=price_check(c,a.service,volume_type=a.volume_type,resource=a.resource,instance_class=a.instance_class,engine=a.engine)
+            elif a.cmd=="compare": result=compare_environments(p,a.target)
             elif a.cmd=="github-template":
                 with p.lock(): result=github_template(p,c,a)
+            elif a.cmd=="iam-template":
+                with p.lock(): result=iam_template(p,c)
+            elif a.cmd=="diagnose": result=diagnose(p,c)
             elif a.cmd in ("status","resume","audit"):
                 result={"identity":identity(c),"record":report(p),"action":"Read-only; reconcile externally before any retry."}
                 if p.p("inventory.json").exists(): result["static_inventory_verified"]=verify_inventory(p,c)
