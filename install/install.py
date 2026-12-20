@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Install one portable ADIE skill for Claude Code and/or Codex."""
-import argparse, json, shutil, sys
+import argparse, json, re, shutil, sys
 from pathlib import Path
 SOURCE=Path(__file__).resolve().parents[1]/"skills"/"adie"
 MARKER=".adie-install.json"
+
+def skill_version():
+    m=re.search(r'^VERSION\s*=\s*"([^"]+)"',(SOURCE/"scripts"/"adie.py").read_text(encoding="utf-8"),re.MULTILINE)
+    if not m: raise SystemExit("Could not read VERSION from adie.py; extract entire ZIP before installing.")
+    return m.group(1)
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--agent",choices=["claude","codex","both"],default="both")
@@ -30,7 +35,7 @@ def main():
         if not (SOURCE/"SKILL.md").is_file(): p.error("Extract entire ZIP before installing.")
         path.parent.mkdir(parents=True,exist_ok=True)
         shutil.copytree(SOURCE,path,ignore=shutil.ignore_patterns("__pycache__","*.pyc"))
-        (path/MARKER).write_text(json.dumps({"name":"adie","version":"2.0.0-preview"}),encoding="utf-8")
+        (path/MARKER).write_text(json.dumps({"name":"adie","version":skill_version()}),encoding="utf-8")
         print("Installed ADIE:",path)
         print("CLI:",path/"scripts"/"adie.py")
     return 0
