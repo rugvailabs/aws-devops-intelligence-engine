@@ -1,9 +1,90 @@
 # Employee guide
-Install Python 3.10+ and your AI coding agent; ask admin for appropriate AWS and GitHub access. Do not buy or create resources yourself before plan review. Extract or clone the private repo, run install/install.ps1 (Windows) or bash install/install.sh (macOS/Linux). Or use python install/install.py --agent both. Project-scope installation: --scope project --project /path/to/app. It copies the whole skill; user scope covers all projects. The installer does not install external tools or require administrator rights. To update, get approved new version, run installer with --uninstall (same agent/scope), then reinstall. Never uninstall application state (.adie) as part of skill updates.
-Open your actual app in Claude Code or Codex, not the skill repository. Start a new agent session if needed. Prompt:
+
+You do not need AWS experience to use ADIE, but you must follow the steps in order. Never buy, create, or delete AWS resources yourself before a reviewed plan exists. Never paste an AWS access key, secret key, or GitHub token into a chat with your agent - not even once, not even to "fix" something faster.
+
+## 1. Before you start
+
+Ask your administrator for: an AWS account and a named profile (not root credentials), a GitHub repository, your monthly budget limit, and which environment you're working in (development/staging/production). Install Python 3.10+ and your AI coding agent (Claude Code or Codex) first.
+
+## 2. Install the skill
+
+Extract or clone the private repo, then run one of:
+- Windows: `install/install.ps1`
+- macOS/Linux: `bash install/install.sh`
+- Any OS: `python install/install.py --agent both`
+
+User-scope install (default) covers every project on your machine; project scope (`--scope project --project /path/to/app`) copies the skill into just that one app. The installer does not install AWS CLI, Terraform, Git, or Docker, and needs no administrator rights - those tools are checked separately (see step 4). To update to an approved new version: run the installer with `--uninstall` (same agent/scope), then reinstall. Never uninstall `.adie` (your project's local state) as part of a skill update - that's your plan/approval/release history.
+
+## 3. Set up AWS access yourself, in a real local terminal
+
+This is the step most likely to go wrong, so do it carefully:
+
+- Open an actual terminal application on your own computer - PowerShell, Command Prompt, Git Bash, or Terminal.app. **Not** a browser tab, not AWS CloudShell, not anything your agent opens for you. Those run somewhere else and won't be visible to the tools on your machine.
+- Run `aws configure --profile <name>` (ask your admin what `<name>` and region should be), or `aws configure set <key> <value> --profile <name>` for each of `aws_access_key_id`, `aws_secret_access_key`, `region`, and `output` (use `json`). Type or paste each value into exactly the command it belongs to - a value pasted into the wrong line (for example, the secret key landing in the region field) will not produce an obvious error until later, and when it does surface, the error message will not explain what's actually wrong.
+- Never tell your agent the access key or secret key, in chat or otherwise. It will never ask you for them. If it ever does, stop and tell your administrator.
+
+## 4. Validate your credentials before anything else
+
+Before `init`, ask your agent to run `check-credentials --profile <name>` (or run it yourself: `python <path-to-adie.py> check-credentials --profile <name>`). It never prints your secret or access key, and it will not echo back a region value that fails to look like a real AWS region - that specific shape of mistake (a credential pasted into the wrong field) is exactly what it's designed to catch early, before it turns into a confusing error later. It reports one of:
+- `MISSING_TOOL` - the AWS CLI isn't installed or isn't on your PATH. Install it and retry.
+- `INCOMPLETE` - one or more of the access key, secret key, or region isn't set for that profile (the `missing` list says which). Go back to step 3 for just that value.
+- `AUTH_FAILED` - everything is present and well-formed locally, but AWS rejected it. Usually means the key/secret pair is incomplete, mismatched, or expired - re-run `aws configure` for that profile with the complete pair from your administrator, rather than guessing which half is wrong.
+- `OK` - you're ready for `init`. It also shows your AWS account ID and identity ARN so you can confirm it's the right account before doing anything else.
+
+## 5. What ADIE can actually deploy
+
+Twelve patterns are fully automatic end to end (plan, approve, provision - with release/rollback or a pause-and-resume lifecycle where it applies). Ask your agent which one fits your app, or read [references/03-architecture.md](../skills/adie/references/03-architecture.md).
+
+| Pattern | What it is | Stop/start/backup | Rollback |
+|---|---|---|---|
+| `static` | S3 + CloudFront website | - | yes |
+| `ecs` | Containers behind a load balancer | stop/start | yes |
+| `lambda` | Serverless function + API | - | yes |
+| `dynamodb` | NoSQL table | - | - |
+| `rds-postgres` | Managed Postgres database | stop/start/backup | - |
+| `ec2` | Single virtual server | stop/start/backup | - |
+| `lightsail` | Simple managed server | stop/start/backup | - |
+| `amplify` | Frontend app hosting | - | - |
+| `github-oidc` | Secure GitHub-to-AWS deploy role | - | - |
+| `mongodb-atlas` | Managed MongoDB | - | - |
+| `bedrock-access` | AI model access grant | - | - |
+| `eks` | Kubernetes cluster | - | - |
+
+Anything not in this table - running an app inside EC2/Lightsail/EKS, connecting Amplify to GitHub, SageMaker, messaging, or anything in an existing/already-running account - stays a guided, manual conversation with your agent, not an automatic action. Your agent will tell you clearly when something is guided-only rather than silently doing something else instead.
+
+## 6. Ask the agent to work
+
+Open your actual application folder in Claude Code or Codex - not the ADIE skill's own folder. Example prompts:
+
 "Use ADIE. Analyze this project and recommend the best AWS deployment architecture. Verify my account and GitHub repository, ask my budget, compare options, generate a plan, and wait for approval before creating resources."
-Then:
-"Use ADIE to deploy this approved static application, verify HTTPS and prepare the GitHub OIDC workflow for administrator review."
+
+"Use ADIE to deploy this approved static application, verify HTTPS, and prepare the GitHub OIDC workflow for administrator review."
+
+"Use ADIE to check on my database - is it healthy, any errors in the last hour?" (read-only `diagnose`, no approval needed)
+
+"Use ADIE to pause my EC2 instance overnight to save cost, with a backup first." (asks for a `backup` approval, then a `stop` approval)
+
 "Use ADIE to inspect the existing infrastructure and help find why production is down. Read-only first."
+
 "Use ADIE to find recurring AWS charges and prepare a safe pause plan. Do not stop or delete anything."
-If asked for a local approval, run it yourself from trusted terminal only after reading exact plan, price and target account. Ask admin if confused. Never paste credentials into chat. If failure, do not retry blindly or delete resources. Use report and contact administrator.
+
+## 7. Approving a change
+
+Before anything is created, changed, started, stopped, or backed up, your agent will show you the plan, its cost, and a fingerprint, then ask you to run an `approve --kind <...>` command yourself, directly in your own trusted terminal - never through the agent, never through a copy-pasted automation. It will ask you to type back an exact line that looks like:
+
+`Human only: type APPROVE INFRA 123456789012 a1b2c3d4e5f6 :`
+
+Type exactly that challenge text back, after reading the plan, price, and target account it describes. A wrong or missing answer cancels the approval; nothing happens silently. Approvals expire after 60 minutes and can only be used once.
+
+## 8. Error recovery and troubleshooting
+
+| You see | What it means | What to do |
+|---|---|---|
+| `AWS ACCOUNT MISMATCH` | Your profile points at a different AWS account than this project is configured for | Stop. Confirm with your admin which account/profile you should be using - do not override and retry |
+| `Only commercial AWS non-root identities supported` | You authenticated as the AWS root user | Never use root credentials; ask your admin for a named profile instead |
+| `Another operation or stale operation lock exists` | A previous ADIE command didn't finish cleanly | Do not delete the lock file yourself; ask your administrator to reconcile it |
+| `...PROVISION_RECONCILE_REQUIRED` / `...ROLLBACK_RECONCILE_REQUIRED` / `...STOP_RECONCILE_REQUIRED` (etc.) | An action failed partway through | Do not retry blindly. Run `report`/`resume` and show the output to your administrator before trying again |
+| `Approval expired` | More than 60 minutes passed between approving and running the action | Re-run the `prepare-*` step and approve again |
+| `Approval declined` | The typed challenge text didn't match exactly | Read the challenge text carefully and retype it exactly, including the account number |
+| `check-credentials` reports `INCOMPLETE` or `AUTH_FAILED` | Your AWS profile is missing something or AWS rejected it | See step 4 - fix only the specific field it names, in your own terminal, never by pasting values to your agent |
+| Anything else unexpected | - | Run `report`, save the output, and contact your administrator. Never retry a failed mutation repeatedly, and never manually delete AWS resources to "clean up" - that is explicitly not automatic in ADIE and should not be improvised |
