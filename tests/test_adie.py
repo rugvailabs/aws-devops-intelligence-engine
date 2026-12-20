@@ -1350,4 +1350,70 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(result["cluster_status"],"ACTIVE"); self.assertEqual(result["scaling_config"],{"desiredSize":2})
     def test_diagnose_cli_registered(self):
         self.assertEqual(adie.parser().parse_args(["diagnose"]).cmd,"diagnose")
+
+    # --- check-credentials: pre-init profile diagnosis, never echoes a secret -----
+    def test_check_credentials_rejects_invalid_profile_name(self):
+        with self.assertRaisesRegex(adie.Refusal,"Invalid profile name"):
+            adie.check_credentials("not a profile!!")
+    @patch.object(adie.shutil,"which",return_value=None)
+    def test_check_credentials_missing_tool(self, _):
+        result=adie.check_credentials("adie-sandbox")
+        self.assertEqual(result["status"],"MISSING_TOOL")
+    @patch.object(adie.shutil,"which",return_value="/usr/bin/aws")
+    @patch.object(adie,"run")
+    def test_check_credentials_incomplete_missing_secret(self, run, _):
+        def side_effect(args,**kw):
+            if args[3]=="aws_access_key_id": return "AKIA...\n"
+            if args[3]=="aws_secret_access_key": raise adie.Refusal("not set")
+            if args[3]=="region": return "ap-south-1\n"
+            raise AssertionError(args)
+        run.side_effect=side_effect
+        result=adie.check_credentials("adie-sandbox")
+        self.assertEqual(result["status"],"INCOMPLETE")
+        self.assertIn("aws_secret_access_key",result["missing"])
+        self.assertTrue(result["access_key_set"]); self.assertFalse(result["secret_key_set"])
+    @patch.object(adie.shutil,"which",return_value="/usr/bin/aws")
+    @patch.object(adie,"run")
+    def test_check_credentials_region_holding_secret_value_never_echoed(self, run, _):
+        # Reproduces the real failure: a secret access key pasted into the region field.
+        bad_region="FAKEzzNotARealRegionLooksLikeASecretKey000"
+        def side_effect(args,**kw):
+            if args[3]=="aws_access_key_id": return "AKIAEXAMPLE\n"
+            if args[3]=="aws_secret_access_key": return "secretvalue\n"
+            if args[3]=="region": return bad_region+"\n"
+            raise AssertionError(args)
+        run.side_effect=side_effect
+        result=adie.check_credentials("adie-sandbox")
+        self.assertEqual(result["status"],"INCOMPLETE")
+        self.assertFalse(result["region_valid_format"])
+        self.assertNotIn("region",result)  # never echo back a value that fails format validation
+        self.assertTrue(any("paste error" in m for m in result["missing"]))
+    @patch.object(adie.shutil,"which",return_value="/usr/bin/aws")
+    @patch.object(adie,"run")
+    def test_check_credentials_ok(self, run, _):
+        def side_effect(args,**kw):
+            if args[0]=="aws" and args[1]=="configure":
+                return {"aws_access_key_id":"AKIAEXAMPLE\n","aws_secret_access_key":"secretvalue\n","region":"ap-south-1\n"}[args[3]]
+            if "sts" in args: return json.dumps({"Account":"123456789012","Arn":"arn:aws:iam::123456789012:user/adie-sandbox"})
+            raise AssertionError(args)
+        run.side_effect=side_effect
+        result=adie.check_credentials("adie-sandbox")
+        self.assertEqual(result["status"],"OK")
+        self.assertEqual(result["account_id"],"123456789012")
+        self.assertEqual(result["region"],"ap-south-1")
+    @patch.object(adie.shutil,"which",return_value="/usr/bin/aws")
+    @patch.object(adie,"run")
+    def test_check_credentials_auth_failed_no_raw_error_leaked(self, run, _):
+        def side_effect(args,**kw):
+            if args[0]=="aws" and args[1]=="configure":
+                return {"aws_access_key_id":"AKIAEXAMPLE\n","aws_secret_access_key":"secretvalue\n","region":"ap-south-1\n"}[args[3]]
+            if "sts" in args: raise adie.Refusal("aws command failed (code 254). Review sanitized local diagnostics; do not retry blindly.")
+            raise AssertionError(args)
+        run.side_effect=side_effect
+        result=adie.check_credentials("adie-sandbox")
+        self.assertEqual(result["status"],"AUTH_FAILED")
+        self.assertNotIn("secretvalue",json.dumps(result))
+    def test_check_credentials_cli_registered(self):
+        ns=adie.parser().parse_args(["check-credentials","--profile","adie-sandbox"])
+        self.assertEqual(ns.profile,"adie-sandbox")
 if __name__=="__main__": unittest.main()

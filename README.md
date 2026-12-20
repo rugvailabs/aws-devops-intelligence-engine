@@ -1,5 +1,5 @@
 # ADIE — AWS DevOps Intelligence Engine
-**2.0.0-preview | Portable Claude Code + Codex skill | Local-first**
+**2.0.0-rc1 | Portable Claude Code + Codex skill | Local-first**
 ADIE helps beginner developers analyze applications, choose AWS architecture, plan budget and security, and follow safe deployment/maintenance workflows. Twelve guarded patterns are implemented end to end (plan -> approve -> provision, with release -> approve -> deploy and rollback where a pattern has one, and gated stop/start/backup/diagnose where it applies): static S3+CloudFront, ECS Fargate+ALB, DynamoDB, single-instance RDS Postgres, Lambda+API Gateway, GitHub OIDC role, EC2, Lightsail, Amplify, MongoDB Atlas, a Bedrock model-access grant, and EKS (cluster + managed node group). App deployment onto EC2/Lightsail/EKS and Amplify's GitHub connection stay guided even though their infrastructure is executable. SageMaker, messaging, and any existing-infrastructure adoption are guided, not executed. Decommission/destroy is never automatic for any pattern. None of the twelve patterns has been applied against a real AWS account yet (see docs/TEST-RESULTS.md) - this is not production-certified software.
 ## Install (Windows)
 From the extracted repository in PowerShell:

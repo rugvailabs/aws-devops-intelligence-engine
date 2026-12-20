@@ -18,7 +18,7 @@ import tempfile
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-preview"
+VERSION = "2.0.0-rc1"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -1128,6 +1128,47 @@ def rollback(p,cfg):
 def doctor():
     return {"version":VERSION,"python":sys.version.split()[0],"tools":{x:bool(shutil.which(x)) for x in ("aws","terraform","git","gh","docker","node","npm")},"note":"Presence only. Verify versions from trusted installers and authenticate separately."}
 
+def check_credentials(profile):
+    # Diagnoses a named AWS CLI profile before any project/config exists. Never prints a raw
+    # secret or access key, and never echoes back a "region" value that fails to look like a
+    # real AWS region - exactly the failure mode that bit a real session: a secret access key
+    # pasted into the region field, which then leaked into a raw botocore endpoint-URL error
+    # once a live call was attempted. Catching that locally, before any AWS call, is the point.
+    require(bool(PROFILE.fullmatch(profile)),"Invalid profile name.")
+    if not shutil.which("aws"):
+        return {"profile":profile,"status":"MISSING_TOOL","reason":"AWS CLI not found on PATH. Run doctor."}
+    def configured(key):
+        try: return run(["aws","configure","get",key,"--profile",profile]).strip()
+        except Refusal: return ""
+    access_key_set=bool(configured("aws_access_key_id"))
+    secret_key_set=bool(configured("aws_secret_access_key"))
+    region_value=configured("region")
+    region_set=bool(region_value)
+    region_valid=bool(region_set and REGION.fullmatch(region_value))
+    result={"profile":profile,"access_key_set":access_key_set,"secret_key_set":secret_key_set,
+            "region_set":region_set,"region_valid_format":region_valid}
+    if region_valid: result["region"]=region_value
+    missing=[]
+    if not access_key_set: missing.append("aws_access_key_id")
+    if not secret_key_set: missing.append("aws_secret_access_key")
+    if not region_set: missing.append("region")
+    elif not region_valid: missing.append("region (set, but does not look like a valid AWS region - check for a paste error, e.g. a credential value landing in the wrong field)")
+    if missing:
+        result["status"]="INCOMPLETE"; result["missing"]=missing
+        return result
+    try:
+        raw=run(["aws","--profile",profile,"--region",region_value,"--no-cli-pager","--output","json","sts","get-caller-identity"],
+                config={"profile":profile,"region":region_value},timeout=20)
+    except Refusal:
+        result["status"]="AUTH_FAILED"
+        result["reason"]=("Credentials are present and well-formed locally, but the identity check failed. Do not retry "
+                           "blindly - verify the access key and secret are a complete, matching, non-expired pair. This "
+                           "tool will not print the raw AWS error, since it can echo back credential material.")
+        return result
+    identity=json.loads(raw) if raw.strip() else {}
+    result["status"]="OK"; result["account_id"]=identity.get("Account"); result["arn"]=identity.get("Arn")
+    return result
+
 def init(p,a):
     require(not p.p("project.json").exists(),"Already initialized; review config before any change.")
     c=validate_config({"name":a.name,"account_id":a.account,"profile":a.profile,"region":a.region,"repository":a.repository,"environment":a.environment,"mode":a.mode,"currency":"USD","monthly_limit":a.budget,"state_bucket":a.state_bucket})
@@ -1398,6 +1439,7 @@ def parser():
     x=sub.add_parser("price-check"); x.add_argument("--service",default="s3"); x.add_argument("--volume-type",default="Standard")
     x.add_argument("--resource",default="vcpu"); x.add_argument("--instance-class",default="db.t4g.micro"); x.add_argument("--engine",default="postgres")
     x=sub.add_parser("compare"); x.add_argument("--target",required=True)
+    x=sub.add_parser("check-credentials"); x.add_argument("--profile",required=True)
     return pa
 
 def main(argv=None):
@@ -1405,6 +1447,7 @@ def main(argv=None):
     try:
         p=Project(a.project)
         if a.cmd=="doctor": result=doctor()
+        elif a.cmd=="check-credentials": result=check_credentials(a.profile)
         elif a.cmd=="inspect": result=inspect(p.root)
         elif a.cmd=="init":
             with p.lock(): result=init(p,a)
