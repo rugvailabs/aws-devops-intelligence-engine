@@ -706,6 +706,12 @@ def start_ecs(p,cfg,inv):
     p.p("lifecycle-state.json").unlink()
     return {"started":inv["service_name"],"restored_desired_count":n}
 
+def scale_ecs(p,cfg,inv,desired_count):
+    # desired_count is bound into the reviewed/approved record itself (see prepare_lifecycle),
+    # so a human approves this exact target number, not a blank check for "scaling" in general.
+    aws(cfg,"ecs","update-service","--cluster",inv["cluster_name"],"--service",inv["service_name"],"--desired-count",str(desired_count))
+    return {"scaled":inv["service_name"],"desired_count":desired_count}
+
 def stop_rds_postgres(p,cfg,inv):
     aws(cfg,"rds","stop-db-instance","--db-instance-identifier",inv["db_instance_identifier"])
     return {"stopping":inv["db_instance_identifier"],
@@ -748,36 +754,46 @@ def backup_lightsail(p,cfg,inv):
     return {"snapshot_name":snap}
 
 # Only these four patterns have a well-defined, reversible stop/start (and where applicable
-# backup) lifecycle at v1. Lambda/DynamoDB/static/Amplify/GitHub-OIDC/MongoDB Atlas/Bedrock-access/
-# EKS have no equivalent "pause the running resource" operation worth automating yet; destroy
-# stays guided-only everywhere per the project's existing no-automatic-destroy invariant.
+# backup/scale) lifecycle at v1. Lambda/DynamoDB/static/Amplify/GitHub-OIDC/MongoDB Atlas/
+# Bedrock-access/EKS have no equivalent "pause the running resource" operation worth
+# automating yet; destroy stays guided-only everywhere per the project's existing
+# no-automatic-destroy invariant - deliberately not revisited by the scale/PR additions below.
 LIFECYCLE_ADAPTERS = {
-    "ecs": {"stop": stop_ecs, "start": start_ecs},
+    "ecs": {"stop": stop_ecs, "start": start_ecs, "scale": scale_ecs},
     "rds-postgres": {"stop": stop_rds_postgres, "start": start_rds_postgres, "backup": backup_rds_postgres},
     "ec2": {"stop": stop_ec2, "start": start_ec2, "backup": backup_ec2},
     "lightsail": {"stop": stop_lightsail, "start": start_lightsail, "backup": backup_lightsail},
 }
+# Extra reviewed parameters each action's prepare step accepts, bound into the signed/approved
+# record itself (not re-suppliable at execute time) so a human approves the exact value, not a
+# blank check - e.g. "scale" always approves one specific desired_count, never "scaling" in general.
+LIFECYCLE_EXTRA_PARAMS = {"scale": {"desired_count"}}
 
-def prepare_lifecycle(action,p,cfg):
+def prepare_lifecycle(action,p,cfg,**extra):
     plan=assert_plan(p,cfg); pattern=current_pattern(p)
     require(pattern in LIFECYCLE_ADAPTERS and action in LIFECYCLE_ADAPTERS[pattern],
             f"No {action} lifecycle action implemented for pattern {pattern!r}.")
+    require(set(extra)==LIFECYCLE_EXTRA_PARAMS.get(action,set()),f"Unexpected or missing parameters for {action}.")
+    if action=="scale":
+        n=extra["desired_count"]
+        require(isinstance(n,int) and 0<=n<=50,"Scale target must be a whole number from 0 to 50; for a larger change, plan infrastructure capacity with your administrator first.")
     ident=identity(cfg); inv=verify_inventory(p,cfg)
     record={"kind":action,"identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),
-            "inventory":fingerprint(inv),"pattern":pattern,"cost":plan["cost"],"created":now().isoformat()}
+            "inventory":fingerprint(inv),"pattern":pattern,"cost":plan["cost"],"created":now().isoformat(),**extra}
     p.save(action+"-review.json",record); p.stage(action.upper()+"_REVIEW_READY")
     return {"review":record,"fingerprint":fingerprint(record)}
 
-LIFECYCLE_PROGRESS_STAGE = {"stop": "STOPPING", "start": "STARTING", "backup": "BACKING_UP"}
-LIFECYCLE_DONE_STAGE = {"stop": "STOPPED", "start": "STARTED", "backup": "BACKED_UP"}
+LIFECYCLE_PROGRESS_STAGE = {"stop": "STOPPING", "start": "STARTING", "backup": "BACKING_UP", "scale": "SCALING"}
+LIFECYCLE_DONE_STAGE = {"stop": "STOPPED", "start": "STARTED", "backup": "BACKED_UP", "scale": "SCALED"}
 
 def run_lifecycle(action,p,cfg):
     r=checked_review(p,cfg,action); inv=verify_inventory(p,cfg)
     require(r["inventory"]==fingerprint(inv),"Inventory changed.")
     pattern=r["pattern"]; require(pattern==current_pattern(p),"Plan pattern changed.")
+    extra={k:r[k] for k in LIFECYCLE_EXTRA_PARAMS.get(action,set())}
     consume(p,action); p.stage(LIFECYCLE_PROGRESS_STAGE[action])
     try:
-        result=LIFECYCLE_ADAPTERS[pattern][action](p,cfg,inv)
+        result=LIFECYCLE_ADAPTERS[pattern][action](p,cfg,inv,**extra)
         p.stage(LIFECYCLE_DONE_STAGE[action])
         return result
     except Exception:
@@ -1361,25 +1377,29 @@ DIAGNOSTIC_ADAPTERS = {
 def _propose_ecs(r):
     steps=[]
     if r.get("status")!="ACTIVE": steps.append(f"Service status is {r.get('status')!r}, not ACTIVE - review recent_events below before anything else.")
-    if r.get("desired_count")!=r.get("running_count"): steps.append("Desired and running task counts differ - check recent_log_messages for a crash loop, verify the deployed image digest, and consider `rollback` to the prior task definition if a recent release caused it.")
+    if r.get("desired_count")!=r.get("running_count"): steps.append("Desired and running task counts differ - check recent_log_messages for a crash loop and verify the deployed image digest; if a recent release caused it, run `prepare-rollback`, `approve --kind rollback`, then `rollback` to the prior task definition.")
     return steps
 def _propose_lambda(r):
     steps=[]
     if r.get("state") not in (None,"Active"): steps.append(f"Function state is {r.get('state')!r} - it may still be updating or have failed initialization; check recent_log_messages.")
-    if r.get("last_update_status") not in (None,"Successful"): steps.append("Last update did not succeed - consider `rollback` to the prior published version.")
+    if r.get("last_update_status") not in (None,"Successful"): steps.append("Last update did not succeed - run `prepare-rollback`, `approve --kind rollback`, then `rollback` to the prior published version.")
     return steps
 def _propose_rds_postgres(r):
     steps=[]
     if r.get("status")!="available": steps.append(f"DB status is {r.get('status')!r}, not available - review recent_events for the reason (backup in progress, storage full, failover) before considering stop/start.")
-    if any((dp.get("Average") or 0)>80 for dp in r.get("cpu_utilization_datapoints") or []): steps.append("CPU utilization has exceeded 80% recently - consider a larger instance class or query optimization, within the approved budget.")
+    datapoints=r.get("cpu_utilization_datapoints") or []
+    if any((dp.get("Average") or 0)>80 for dp in datapoints): steps.append("CPU utilization has exceeded 80% recently - within the approved budget, discuss a larger instance class or query optimization with your administrator (not an automated action; changing instance class requires a reviewed Terraform change).")
+    elif datapoints and all((dp.get("Average") or 0)<5 for dp in datapoints): steps.append("CPU utilization has stayed under 5% - this instance may be over-provisioned for its workload; consider a smaller instance class at the next planned maintenance window to reduce cost, with your administrator's review.")
     return steps
 def _propose_ec2(r):
     steps=[]
-    if r.get("instance_state")!="running": steps.append(f"Instance state is {r.get('instance_state')!r} - confirm this was an intentional `stop`, otherwise `start` it.")
+    if r.get("instance_state")!="running": steps.append(f"Instance state is {r.get('instance_state')!r} - if unintentional, run `prepare-start`, `approve --kind start`, then `start`.")
     if r.get("system_status") not in (None,"ok") or r.get("instance_status") not in (None,"ok"): steps.append("A system or instance status check is failing - review the AWS Health Dashboard; a degraded host may need instance replacement.")
+    datapoints=r.get("cpu_utilization_datapoints") or []
+    if datapoints and all((dp.get("Average") or 0)<5 for dp in datapoints): steps.append("CPU utilization has stayed under 5% - this instance may be over-provisioned; consider a smaller instance type with your administrator's review.")
     return steps
 def _propose_lightsail(r):
-    return [f"Instance state is {r.get('state')!r} - confirm this was an intentional `stop`, otherwise `start` it."] if r.get("state")!="running" else []
+    return [f"Instance state is {r.get('state')!r} - if unintentional, run `prepare-start`, `approve --kind start`, then `start`."] if r.get("state")!="running" else []
 def _propose_eks(r):
     steps=[]
     if r.get("cluster_health_issues"): steps.append(f"Cluster reports health issues: {r['cluster_health_issues']} - review each issue code before any change.")
@@ -1530,6 +1550,56 @@ def github_template(p,c,a):
     dst=p.p("github-static-review.yml.txt"); dst.write_text(wf,encoding="utf-8")
     return {"review_only":str(dst),"note":"No GitHub settings modified. Administrator must independently configure OIDC role trust and protected environment, review pinned actions, artifact provenance and browser validation. See 06-github.md."}
 
+def prepare_github_pr(p,cfg,a):
+    # Converts the previously review-only workflow template into a gated, executable step:
+    # a human still approves the exact rendered content and target branch before anything
+    # touches the real repo, same as every other prepare/approve/execute action. This never
+    # pushes to or merges into the base branch directly - only a brand-new branch, only a
+    # pull request a human still has to review and merge themselves.
+    plan=assert_plan(p,cfg)
+    result=github_template(p,cfg,a)
+    gh=github_check(p,cfg)
+    require(gh.get("viewer_permission") in ("WRITE","MAINTAIN","ADMIN"),"Insufficient GitHub permission to open a pull request on this repository.")
+    content=Path(result["review_only"]).read_text(encoding="utf-8")
+    require(not run(["git","status","--porcelain"],cwd=p.root,config=cfg).strip(),
+            "Working tree has uncommitted changes; commit or stash them first so only the reviewed workflow file is committed.")
+    base=run(["git","rev-parse","--abbrev-ref","HEAD"],cwd=p.root,config=cfg).strip()
+    require(base not in ("HEAD",""),"Detached HEAD; checkout a real branch first.")
+    branch=f"adie/{cfg['name']}-{cfg['environment']}-deploy-workflow"
+    ident=identity(cfg)
+    record={"kind":"github-pr","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),
+            "branch":branch,"base_branch":base,"workflow_content_hash":digest(content.encode()),"created":now().isoformat()}
+    p.save("github-pr-review.json",record); p.stage("GITHUB_PR_REVIEW_READY")
+    return {"review":record,"fingerprint":fingerprint(record),"file":result["review_only"],
+            "warning":"Review the rendered workflow file before approving. This creates a new branch, commits only that one file, pushes it, and opens a pull request for human review - it never pushes to or merges into the base branch, and the local checkout returns to it afterward."}
+
+def github_pr(p,cfg):
+    r=checked_review(p,cfg,"github-pr")
+    path=p.p("github-static-review.yml.txt")
+    require(path.is_file(),"Reviewed workflow file is missing; prepare again.")
+    content=path.read_text(encoding="utf-8")
+    require(digest(content.encode())==r["workflow_content_hash"],"Reviewed workflow content changed; prepare and approve again.")
+    require(not run(["git","status","--porcelain"],cwd=p.root,config=cfg).strip(),"Working tree changed since approval; reconcile before continuing.")
+    consume(p,"github-pr"); p.stage("GITHUB_PR_CREATING")
+    base=r["base_branch"]; branch=r["branch"]
+    try:
+        run(["git","checkout","-b",branch],cwd=p.root,config=cfg)
+        dest=p.root/".github/workflows"/f"adie-deploy-{cfg['environment']}.yml"
+        dest.parent.mkdir(parents=True,exist_ok=True)
+        dest.write_text(content,encoding="utf-8")
+        run(["git","add",str(dest.relative_to(p.root))],cwd=p.root,config=cfg)
+        run(["git","commit","-m",f"Add ADIE-generated deploy workflow for {cfg['environment']}"],cwd=p.root,config=cfg)
+        run(["git","push","-u","origin",branch],cwd=p.root,config=cfg)
+        pr_out=run(["gh","pr","create","--title",f"Add ADIE deploy workflow ({cfg['environment']})",
+                    "--body","Generated by ADIE for administrator review. Requires manual OIDC role/trust setup before this can run successfully - see SECURITY.md and references/06-github.md.",
+                    "--base",base,"--head",branch],cwd=p.root,config=cfg)
+        run(["git","checkout",base],cwd=p.root,config=cfg)
+    except Exception:
+        p.stage("GITHUB_PR_RECONCILE_REQUIRED"); raise
+    p.stage("GITHUB_PR_CREATED",branch=branch)
+    return {"branch":branch,"base":base,"pr_output":pr_out.strip(),
+            "note":"Pull request opened for human review and merge; nothing was pushed to or merged into the base branch, and the local checkout is back on it."}
+
 def iam_template(p,c):
     # Review-only rendering of the example IAM JSON for this project; creates no IAM resources.
     inv=verify_inventory(p,c); identity(c)
@@ -1547,7 +1617,7 @@ def iam_template(p,c):
 
 def parser():
     pa=argparse.ArgumentParser(description=__doc__); pa.add_argument("--project",default="."); pa.add_argument("--version",action="version",version=VERSION); sub=pa.add_subparsers(dest="cmd",required=True)
-    for cmd in ("doctor","discover-profiles","inspect","discover","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","destroy","logs","update"): sub.add_parser(cmd)
+    for cmd in ("doctor","discover-profiles","inspect","discover","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","scale","destroy","logs","update"): sub.add_parser(cmd)
     x=sub.add_parser("init")
     for k in ("name","account","profile","region","repository"): x.add_argument("--"+k,required=True)
     x.add_argument("--environment",choices=["development","staging","production"],required=True); x.add_argument("--mode",choices=["new","existing"],required=True); x.add_argument("--budget",type=float,required=True); x.add_argument("--state-bucket",default="")
@@ -1581,9 +1651,12 @@ def parser():
     x.add_argument("--instance-types",default="t3.medium"); x.add_argument("--desired-size",type=int,default=2)
     x.add_argument("--min-size",type=int,default=1); x.add_argument("--max-size",type=int,default=3)
     for cmd in ("prepare-stop","prepare-start","prepare-backup"): sub.add_parser(cmd)
+    x=sub.add_parser("prepare-scale"); x.add_argument("--desired-count",type=int,required=True)
     x=sub.add_parser("prepare-release"); x.add_argument("--artifact",required=True)
-    x=sub.add_parser("approve"); x.add_argument("--kind",choices=["infra","release","rollback","stop","start","backup"],required=True)
+    x=sub.add_parser("approve"); x.add_argument("--kind",choices=["infra","release","rollback","stop","start","backup","scale","github-pr"],required=True)
     x=sub.add_parser("github-template"); x.add_argument("--role",required=True); x.add_argument("--artifact",required=True)
+    x=sub.add_parser("prepare-github-pr"); x.add_argument("--role",required=True); x.add_argument("--artifact",required=True)
+    sub.add_parser("github-pr")
     x=sub.add_parser("price-check"); x.add_argument("--service",default="s3"); x.add_argument("--volume-type",default="Standard")
     x.add_argument("--resource",default="vcpu"); x.add_argument("--instance-class",default="db.t4g.micro"); x.add_argument("--engine",default="postgres")
     x=sub.add_parser("compare"); x.add_argument("--target",required=True)
@@ -1648,7 +1721,9 @@ def main(argv=None):
                 with p.lock(): result=provision(p,c)
             elif a.cmd in ("prepare-stop","prepare-start","prepare-backup"):
                 with p.lock(): result=prepare_lifecycle(a.cmd.removeprefix("prepare-"),p,c)
-            elif a.cmd in ("stop","start","backup"):
+            elif a.cmd=="prepare-scale":
+                with p.lock(): result=prepare_lifecycle("scale",p,c,desired_count=a.desired_count)
+            elif a.cmd in ("stop","start","backup","scale"):
                 pattern=p.get("plan.json").get("pattern") if p.p("plan.json").is_file() else None
                 if pattern in LIFECYCLE_ADAPTERS and a.cmd in LIFECYCLE_ADAPTERS[pattern]:
                     with p.lock(): result=run_lifecycle(a.cmd,p,c)
@@ -1667,6 +1742,10 @@ def main(argv=None):
             elif a.cmd=="compare": result=compare_environments(p,a.target)
             elif a.cmd=="github-template":
                 with p.lock(): result=github_template(p,c,a)
+            elif a.cmd=="prepare-github-pr":
+                with p.lock(): result=prepare_github_pr(p,c,a)
+            elif a.cmd=="github-pr":
+                with p.lock(): result=github_pr(p,c)
             elif a.cmd=="iam-template":
                 with p.lock(): result=iam_template(p,c)
             elif a.cmd=="diagnose": result=diagnose(p,c)

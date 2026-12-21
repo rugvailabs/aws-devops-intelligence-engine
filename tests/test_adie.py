@@ -1319,6 +1319,137 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(pa.parse_args(["approve","--kind","stop"]).kind,"stop")
         self.assertEqual(pa.parse_args(["approve","--kind","backup"]).kind,"backup")
 
+    # --- Scale: the exact approved number, never a blank check -------------------
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    def test_ecs_scale_to_exact_approved_value(self, verify_inv, _):
+        name="adie-123456789012-demo-development"
+        plan=adie.plan_object(CFG,adie.inspect(ROOT/"examples/mern"),args(pattern="ecs"))
+        self.p.save("plan.json",plan)
+        verify_inv.return_value={"config":adie.fingerprint(CFG),"cluster_name":name,"service_name":name}
+        review=adie.prepare_lifecycle("scale",self.p,CFG,desired_count=5)["review"]
+        self.assertEqual(review["desired_count"],5)
+        self.approve_lifecycle("scale",review)
+        with patch.object(adie,"aws") as aws:
+            result=adie.run_lifecycle("scale",self.p,CFG)
+            aws.assert_any_call(CFG,"ecs","update-service","--cluster",name,"--service",name,"--desired-count","5")
+        self.assertEqual(result["desired_count"],5)
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    def test_ecs_scale_rejects_out_of_range(self, verify_inv, _):
+        plan=adie.plan_object(CFG,adie.inspect(ROOT/"examples/mern"),args(pattern="ecs"))
+        self.p.save("plan.json",plan)
+        with self.assertRaisesRegex(adie.Refusal,"0 to 50"):
+            adie.prepare_lifecycle("scale",self.p,CFG,desired_count=500)
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    def test_ecs_scale_requires_desired_count_param(self, verify_inv, _):
+        plan=adie.plan_object(CFG,adie.inspect(ROOT/"examples/mern"),args(pattern="ecs"))
+        self.p.save("plan.json",plan)
+        with self.assertRaisesRegex(adie.Refusal,"Unexpected or missing parameters"):
+            adie.prepare_lifecycle("scale",self.p,CFG)
+    def test_scale_not_implemented_for_rds(self):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="rds-postgres"))
+        self.p.save("plan.json",plan)
+        with self.assertRaisesRegex(adie.Refusal,"No scale lifecycle action"):
+            adie.prepare_lifecycle("scale",self.p,CFG,desired_count=2)
+    def test_scale_cli_registered(self):
+        pa=adie.parser()
+        ns=pa.parse_args(["prepare-scale","--desired-count","3"])
+        self.assertEqual(ns.desired_count,3)
+        self.assertEqual(pa.parse_args(["approve","--kind","scale"]).kind,"scale")
+        self.assertEqual(pa.parse_args(["scale"]).cmd,"scale")
+
+    # --- GitHub PR: workflow creation gated the same as every other mutation ------
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"github_check",return_value={"viewer_permission":"WRITE","default_branch":"main"})
+    @patch.object(adie,"github_template")
+    @patch.object(adie,"run")
+    def test_prepare_github_pr_builds_review(self, run, github_template, github_check, _):
+        self.planned()
+        github_template.return_value={"review_only":str(self.p.p("github-static-review.yml.txt"))}
+        self.p.p("github-static-review.yml.txt").write_text("name: x\non: push\njobs: {}\n",encoding="utf-8")
+        def side_effect(args,**kw):
+            if args==["git","status","--porcelain"]: return ""
+            if args==["git","rev-parse","--abbrev-ref","HEAD"]: return "main\n"
+            raise AssertionError(args)
+        run.side_effect=side_effect
+        a=argparse.Namespace(role="arn:aws:iam::123456789012:role/x",artifact="dist")
+        result=adie.prepare_github_pr(self.p,CFG,a)
+        self.assertEqual(result["review"]["base_branch"],"main")
+        self.assertEqual(result["review"]["branch"],"adie/demo-development-deploy-workflow")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"github_check",return_value={"viewer_permission":"READ","default_branch":"main"})
+    @patch.object(adie,"github_template",return_value={"review_only":"irrelevant"})
+    def test_prepare_github_pr_refuses_without_write_access(self, github_template, github_check, _):
+        self.planned()
+        with self.assertRaisesRegex(adie.Refusal,"Insufficient GitHub permission"):
+            adie.prepare_github_pr(self.p,CFG,argparse.Namespace(role="arn:aws:iam::123456789012:role/x",artifact="dist"))
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"github_check",return_value={"viewer_permission":"WRITE","default_branch":"main"})
+    @patch.object(adie,"github_template")
+    @patch.object(adie,"run")
+    def test_prepare_github_pr_refuses_dirty_working_tree(self, run, github_template, github_check, _):
+        self.planned()
+        github_template.return_value={"review_only":str(self.p.p("github-static-review.yml.txt"))}
+        self.p.p("github-static-review.yml.txt").write_text("name: x\n",encoding="utf-8")
+        run.return_value=" M somefile.py\n"
+        with self.assertRaisesRegex(adie.Refusal,"uncommitted changes"):
+            adie.prepare_github_pr(self.p,CFG,argparse.Namespace(role="arn:aws:iam::123456789012:role/x",artifact="dist"))
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"github_check",return_value={"viewer_permission":"WRITE","default_branch":"main"})
+    @patch.object(adie,"github_template")
+    @patch.object(adie,"run")
+    def test_github_pr_full_cycle_never_touches_base_directly(self, run, github_template, github_check, _):
+        self.planned()
+        github_template.return_value={"review_only":str(self.p.p("github-static-review.yml.txt"))}
+        self.p.p("github-static-review.yml.txt").write_text("name: x\non: push\njobs: {}\n",encoding="utf-8")
+        def prep_side_effect(args,**kw):
+            if args==["git","status","--porcelain"]: return ""
+            if args==["git","rev-parse","--abbrev-ref","HEAD"]: return "main\n"
+            raise AssertionError(args)
+        run.side_effect=prep_side_effect
+        review=adie.prepare_github_pr(self.p,CFG,argparse.Namespace(role="arn:aws:iam::123456789012:role/x",artifact="dist"))["review"]
+        self.p.save("github-pr-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
+        calls=[]
+        def exec_side_effect(args,**kw):
+            calls.append(args)
+            if args==["git","status","--porcelain"]: return ""
+            if args[:2]==["gh","pr"]: return "https://github.com/example/demo/pull/1\n"
+            return ""
+        run.side_effect=exec_side_effect
+        result=adie.github_pr(self.p,CFG)
+        self.assertEqual(result["branch"],"adie/demo-development-deploy-workflow")
+        self.assertIn(["git","checkout","-b","adie/demo-development-deploy-workflow"],calls)
+        self.assertIn(["git","push","-u","origin","adie/demo-development-deploy-workflow"],calls)
+        self.assertIn(["git","checkout","main"],calls)
+        self.assertFalse(any(c[:3]==["git","push","origin"] and "main" in c for c in calls))  # never pushes main
+        self.assertFalse(self.p.p("github-pr-approval.json").exists())
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"github_check",return_value={"viewer_permission":"WRITE","default_branch":"main"})
+    @patch.object(adie,"github_template")
+    @patch.object(adie,"run")
+    def test_github_pr_push_failure_marks_reconcile_required(self, run, github_template, github_check, _):
+        self.planned()
+        github_template.return_value={"review_only":str(self.p.p("github-static-review.yml.txt"))}
+        self.p.p("github-static-review.yml.txt").write_text("name: x\non: push\njobs: {}\n",encoding="utf-8")
+        run.side_effect=lambda args,**kw: "" if args!=["git","rev-parse","--abbrev-ref","HEAD"] else "main\n"
+        review=adie.prepare_github_pr(self.p,CFG,argparse.Namespace(role="arn:aws:iam::123456789012:role/x",artifact="dist"))["review"]
+        self.p.save("github-pr-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
+        def exec_side_effect(args,**kw):
+            if args[:2]==["git","push"]: raise adie.Refusal("push failed")
+            return ""
+        run.side_effect=exec_side_effect
+        with self.assertRaises(adie.Refusal):
+            adie.github_pr(self.p,CFG)
+        self.assertEqual(adie.read_json(self.p.p("state.json"))["stage"],"GITHUB_PR_RECONCILE_REQUIRED")
+    def test_github_pr_cli_registered(self):
+        pa=adie.parser()
+        ns=pa.parse_args(["prepare-github-pr","--role","arn:aws:iam::123456789012:role/x","--artifact","dist"])
+        self.assertEqual(ns.artifact,"dist")
+        self.assertEqual(pa.parse_args(["approve","--kind","github-pr"]).kind,"github-pr")
+        self.assertEqual(pa.parse_args(["github-pr"]).cmd,"github-pr")
+
     # --- Diagnose: read-only troubleshooting snapshot, no approval needed ---------
     def test_diagnose_guided_only_without_plan(self):
         self.assertEqual(adie.diagnose(self.p,CFG)["status"],"GUIDED_ONLY")
@@ -1368,6 +1499,15 @@ class TestADIE(unittest.TestCase):
             aws.side_effect=[{"DBInstances":[{"DBInstanceStatus":"available"}]},{"Events":[]},{"Datapoints":[{"Average":92.5}]}]
             result=adie.diagnose(self.p,CFG)
         self.assertTrue(any("CPU utilization" in s for s in result["suggested_next_steps"]))
+    @patch.object(adie,"verify_inventory")
+    def test_diagnose_rds_postgres_low_cpu_proposes_downsize(self, verify_inv):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="rds-postgres"))
+        self.p.save("plan.json",plan); self.p.save("inventory.json",{"config":adie.fingerprint(CFG)})
+        verify_inv.return_value={"db_instance_identifier":"demo-db"}
+        with patch.object(adie,"aws") as aws:
+            aws.side_effect=[{"DBInstances":[{"DBInstanceStatus":"available"}]},{"Events":[]},{"Datapoints":[{"Average":1.2},{"Average":2.1}]}]
+            result=adie.diagnose(self.p,CFG)
+        self.assertTrue(any("over-provisioned" in s for s in result["suggested_next_steps"]))
     @patch.object(adie,"verify_inventory")
     def test_diagnose_eks(self, verify_inv):
         plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="eks"))

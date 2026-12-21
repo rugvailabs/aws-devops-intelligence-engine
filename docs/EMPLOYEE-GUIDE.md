@@ -49,7 +49,7 @@ Twelve patterns are fully automatic end to end (plan, approve, provision - with 
 | Pattern | What it is | Stop/start/backup | Rollback |
 |---|---|---|---|
 | `static` | S3 + CloudFront website | - | yes |
-| `ecs` | Containers behind a load balancer | stop/start | yes |
+| `ecs` | Containers behind a load balancer | stop/start/scale | yes |
 | `lambda` | Serverless function + API | - | yes |
 | `dynamodb` | NoSQL table | - | - |
 | `rds-postgres` | Managed Postgres database | stop/start/backup | - |
@@ -74,6 +74,10 @@ Open your actual application folder in Claude Code or Codex - not the ADIE skill
 "Use ADIE to check on my database - is it healthy, any errors in the last hour?" (read-only `diagnose`, no approval needed - if it finds something wrong, it suggests a likely cause and next step, but never fixes it without you approving that separately)
 
 "Use ADIE to pause my EC2 instance overnight to save cost, with a backup first." (asks for a `backup` approval, then a `stop` approval)
+
+"Use ADIE to scale my container service up to 5 for the launch, then back down to 2 tomorrow." (each number is its own reviewed `scale` approval - never a blank "scale as needed")
+
+"Use ADIE to open a pull request with the GitHub deploy workflow for my admin to review." (`static` pattern only - opens a PR, never pushes to your main branch, you or your admin still merge it)
 
 "Use ADIE to inspect the existing infrastructure and help find why production is down. Read-only first."
 
