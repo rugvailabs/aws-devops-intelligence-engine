@@ -24,7 +24,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc10"
+VERSION = "2.0.0-rc11"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -369,7 +369,7 @@ PATTERN_REQUIRED_ACTIONS = {
                "cloudfront:CreateOriginAccessControl", "cloudfront:CreateDistribution", "cloudfront:TagResource", "cloudfront:GetDistribution",
                "acm:RequestCertificate", "acm:DescribeCertificate", "acm:AddTagsToCertificate",
                "route53:ChangeResourceRecordSets", "route53:GetHostedZone", "route53:ListResourceRecordSets", "tag:GetResources"],
-    "ecs": ["ecr:CreateRepository", "ecr:TagResource", "ecr:DescribeRepositories", "ecr:DescribeImages",
+    "ecs": ["ecr:CreateRepository", "ecr:TagResource", "ecr:DescribeRepositories", "ecr:DescribeImages", "ecr:ListTagsForResource",
             "logs:CreateLogGroup", "logs:TagLogGroup", "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy",
             "iam:PassRole", "iam:TagRole", "iam:GetRole", "ecs:CreateCluster", "ecs:TagResource", "ecs:DescribeClusters",
             "ec2:CreateSecurityGroup", "ec2:AuthorizeSecurityGroupIngress", "ec2:AuthorizeSecurityGroupEgress",
@@ -378,16 +378,16 @@ PATTERN_REQUIRED_ACTIONS = {
             "elasticloadbalancing:CreateTargetGroup", "elasticloadbalancing:CreateListener", "elasticloadbalancing:DescribeLoadBalancers",
             "elasticloadbalancing:AddTags", "ecs:RegisterTaskDefinition", "ecs:CreateService", "ecs:DescribeServices",
             "ecs:DescribeTaskDefinition", "ecs:UpdateService", "ssm:PutParameter", "ssm:GetParameters", "ssm:AddTagsToResource"],
-    "dynamodb": ["dynamodb:CreateTable", "dynamodb:DescribeTable", "dynamodb:TagResource", "dynamodb:UpdateContinuousBackups"],
+    "dynamodb": ["dynamodb:CreateTable", "dynamodb:DescribeTable", "dynamodb:TagResource", "dynamodb:UpdateContinuousBackups", "dynamodb:ListTagsOfResource"],
     "rds-postgres": ["rds:CreateDBInstance", "rds:CreateDBSubnetGroup", "rds:DescribeDBInstances", "rds:DescribeDBSubnetGroups",
-                      "rds:AddTagsToResource", "ec2:CreateSecurityGroup", "ec2:AuthorizeSecurityGroupIngress",
+                      "rds:AddTagsToResource", "rds:ListTagsForResource", "ec2:CreateSecurityGroup", "ec2:AuthorizeSecurityGroupIngress",
                       "ec2:DescribeSecurityGroups", "ec2:CreateTags", "ec2:DescribeVpcs", "ec2:DescribeSubnets", "ec2:DescribeRouteTables",
                       "secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret",
                       "rds:StopDBInstance", "rds:StartDBInstance", "rds:CreateDBSnapshot", "rds:RestoreDBInstanceFromDBSnapshot",
                       "rds:DescribeDBSnapshots", "rds:DescribeEvents"],
     "lambda": ["lambda:CreateFunction", "lambda:GetFunction", "lambda:TagResource", "lambda:PublishVersion", "lambda:CreateAlias",
                "lambda:GetAlias", "lambda:UpdateAlias", "lambda:UpdateFunctionCode", "lambda:AddPermission",
-               "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole", "iam:TagRole",
+               "iam:CreateRole", "iam:GetRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole", "iam:TagRole",
                "logs:CreateLogGroup", "logs:TagLogGroup",
                # API Gateway authorizes IAM principals by HTTP verb, not per-operation action
                # names - apigatewayv2 create/get/update/delete-api/integration/route/stage all
@@ -398,7 +398,7 @@ PATTERN_REQUIRED_ACTIONS = {
             "ec2:AllocateAddress", "ec2:AssociateAddress", "ec2:CreateTags", "ec2:DescribeInstances", "ec2:DescribeSecurityGroups",
             "ec2:DescribeVpcs", "ec2:DescribeSubnets", "ec2:DescribeRouteTables",
             "ec2:DescribeAddresses", "ec2:DescribeInstanceStatus", "ec2:StopInstances", "ec2:StartInstances", "ec2:CreateImage",
-            "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole", "iam:CreateInstanceProfile", "iam:AddRoleToInstanceProfile",
+            "iam:CreateRole", "iam:GetRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole", "iam:CreateInstanceProfile", "iam:AddRoleToInstanceProfile",
             # GIndustries gaps #16/#17: app deployment onto EC2 was guided-only - the
             # artifact bucket + SSM deploy document below are the infra side of closing
             # it; s3:PutObject/ssm:SendCommand/ssm:GetCommandInvocation are what the
@@ -415,7 +415,7 @@ PATTERN_REQUIRED_ACTIONS = {
     "mongodb-atlas": [],
     "bedrock-access": ["iam:CreatePolicy", "iam:TagPolicy", "iam:GetPolicy"],
     "eks": ["eks:CreateCluster", "eks:DescribeCluster", "eks:TagResource", "eks:CreateNodegroup", "eks:DescribeNodegroup",
-            "eks:UpdateNodegroupConfig", "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole",
+            "eks:UpdateNodegroupConfig", "iam:CreateRole", "iam:GetRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole",
             "iam:TagRole", "ec2:DescribeSubnets", "ec2:DescribeVpcs", "ec2:DescribeRouteTables", "ec2:DescribeSecurityGroups"],
     "terraform-state-bootstrap": ["s3:CreateBucket", "s3:PutBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
                                   "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutBucketPolicy", "s3:GetBucketPolicy",
@@ -903,7 +903,7 @@ AWS_TRANSIENT_ERROR_RE = re.compile(r"Throttling|RequestLimitExceeded|TooManyReq
 AWS_TRANSIENT_MAX_RETRIES = 3
 AWS_TRANSIENT_BACKOFF_SECONDS = 2
 
-def run(args, cwd=None, config=None, timeout=90, retry_transient=False):
+def run(args, cwd=None, config=None, timeout=90, retry_transient=False, check=True):
     tool, _ = locate_tool(args[0])
     require(tool, f"Missing tool: {args[0]}. Run doctor.")
     attempts = AWS_TRANSIENT_MAX_RETRIES+1 if retry_transient else 1
@@ -916,11 +916,17 @@ def run(args, cwd=None, config=None, timeout=90, retry_transient=False):
         if proc.returncode == 0 or attempt == attempts-1 or not AWS_TRANSIENT_ERROR_RE.search(proc.stderr or ""):
             break
         time.sleep(AWS_TRANSIENT_BACKOFF_SECONDS*(attempt+1))
+    # check=False returns the raw CompletedProcess so a caller can classify stderr
+    # itself (e.g. distinguishing "resource not found" from "access denied") instead
+    # of collapsing every failure into one generic Refusal - used only by narrow,
+    # read-only diagnostic callers; never printed/echoed raw regardless.
+    if not check:
+        return proc
     # Do not print raw stderr: it may contain credentials, tokens or customer data.
     require(proc.returncode == 0, f"{args[0]} command failed (code {proc.returncode}). Review sanitized local diagnostics; do not retry blindly.")
     return proc.stdout
 
-def aws(cfg, *args, timeout=90, json_result=True, region=None):
+def aws(cfg, *args, timeout=90, json_result=True, region=None, check=True):
     # region overrides cfg["region"] only for this call; needed for APIs with a fixed
     # endpoint region (e.g. Pricing API is us-east-1/ap-south-1 only, regardless of the
     # region whose prices are being queried).
@@ -930,8 +936,10 @@ def aws(cfg, *args, timeout=90, json_result=True, region=None):
     # chain, which would silently ignore the temporary session and fall back to the
     # operator's base profile instead.
     base = ["aws"] if cfg.get("_session_access_key_id") else ["aws", "--profile", cfg["profile"]]
-    raw = run([*base, "--region", region or cfg["region"], "--no-cli-pager", "--output", "json", *args], config=cfg, timeout=timeout, retry_transient=True)
-    return json.loads(raw) if json_result and raw.strip() else ({} if json_result else raw)
+    result = run([*base, "--region", region or cfg["region"], "--no-cli-pager", "--output", "json", *args],
+                 config=cfg, timeout=timeout, retry_transient=True, check=check)
+    if not check: return result
+    return json.loads(result) if json_result and result.strip() else ({} if json_result else result)
 
 def identity(cfg):
     try:
@@ -1632,6 +1640,140 @@ AWS_CREDENTIAL_EXPIRY_RE = re.compile(r"ExpiredToken(?:Exception)?|RequestExpire
                                        r"security token included in the request is expired")
 PROVISION_STALL_SECONDS = 90
 
+# Root-cause fix (kalanestham real-world deployment: AWS successfully created an S3
+# bucket, but Terraform itself reported the create as failed - a known class of
+# real-world Terraform/AWS-provider behavior where the API call succeeds server-side
+# but the provider's own response handling or a subsequent read fails). The retry logic
+# above trusts Terraform's own apply_complete/apply_errored event stream as ground
+# truth for "did this mutate anything" - this incident proves that signal can be wrong.
+# Before ever concluding a resource is safe to retry, independently ask AWS itself.
+# Tri-state, same spirit as _pid_alive: "exists"/"not_found" only when confident;
+# "permission_denied"/"check_failed"/"owned_by_other" must never be treated as "safe to
+# retry" - an inconclusive or suspicious result is exactly how a blind retry could
+# create a conflicting or duplicate resource, the thing this whole check exists to stop.
+AWS_ACCESS_DENIED_RE = re.compile(r"AccessDenied(?:Exception)?|UnauthorizedException|is not authorized to perform")
+S3_NOT_FOUND_RE = re.compile(r"NoSuchBucket")
+IAM_NOT_FOUND_RE = re.compile(r"NoSuchEntity")
+GENERIC_NOT_FOUND_RE = re.compile(r"ResourceNotFoundException")
+RDS_NOT_FOUND_RE = re.compile(r"DBInstanceNotFound")
+LIGHTSAIL_NOT_FOUND_RE = re.compile(r"NotFoundException")
+
+def _tags_match_project(tags, cfg):
+    return tags.get("ADIEProject") == cfg["name"] and tags.get("Environment") == cfg["environment"]
+
+def _aws_resource_status(cfg, args, not_found_re):
+    proc = aws(cfg, *args, check=False)
+    if proc.returncode == 0:
+        return {"status": "exists", "body": json.loads(proc.stdout) if proc.stdout.strip() else {}}
+    stderr = proc.stderr or ""
+    if not_found_re.search(stderr): return {"status": "not_found"}
+    if AWS_ACCESS_DENIED_RE.search(stderr): return {"status": "permission_denied"}
+    return {"status": "check_failed"}
+
+def _check_s3_bucket_exists(cfg, name):
+    result = _aws_resource_status(cfg, ("s3api", "get-bucket-tagging", "--bucket", name, "--expected-bucket-owner", cfg["account_id"]), S3_NOT_FOUND_RE)
+    if result["status"] != "exists": return result
+    tags = {t["Key"]: t["Value"] for t in result["body"].get("TagSet", [])}
+    return {"status": "exists"} if _tags_match_project(tags, cfg) else {"status": "owned_by_other"}
+
+def _check_iam_role_exists(cfg, name):
+    result = _aws_resource_status(cfg, ("iam", "get-role", "--role-name", name), IAM_NOT_FOUND_RE)
+    if result["status"] != "exists": return result
+    tags = {t["Key"]: t["Value"] for t in result["body"].get("Role", {}).get("Tags", [])}
+    return {"status": "exists"} if _tags_match_project(tags, cfg) else {"status": "owned_by_other"}
+
+def _check_iam_policy_exists(cfg, name):
+    arn = f"arn:aws:iam::{cfg['account_id']}:policy/{name}"
+    result = _aws_resource_status(cfg, ("iam", "get-policy", "--policy-arn", arn), IAM_NOT_FOUND_RE)
+    if result["status"] != "exists": return result
+    tags = {t["Key"]: t["Value"] for t in result["body"].get("Policy", {}).get("Tags", [])}
+    return {"status": "exists"} if _tags_match_project(tags, cfg) else {"status": "owned_by_other"}
+
+def _check_dynamodb_table_exists(cfg, name):
+    result = _aws_resource_status(cfg, ("dynamodb", "describe-table", "--table-name", name), GENERIC_NOT_FOUND_RE)
+    if result["status"] != "exists": return result
+    arn = result["body"].get("Table", {}).get("TableArn")
+    if not arn: return {"status": "check_failed"}
+    tags_result = _aws_resource_status(cfg, ("dynamodb", "list-tags-of-resource", "--resource-arn", arn), GENERIC_NOT_FOUND_RE)
+    if tags_result["status"] != "exists": return tags_result
+    tags = {t["Key"]: t["Value"] for t in tags_result["body"].get("Tags", [])}
+    return {"status": "exists"} if _tags_match_project(tags, cfg) else {"status": "owned_by_other"}
+
+def _check_lambda_function_exists(cfg, name):
+    result = _aws_resource_status(cfg, ("lambda", "get-function", "--function-name", name), GENERIC_NOT_FOUND_RE)
+    if result["status"] != "exists": return result
+    tags = result["body"].get("Tags", {})
+    return {"status": "exists"} if _tags_match_project(tags, cfg) else {"status": "owned_by_other"}
+
+def _check_ecr_repository_exists(cfg, name):
+    result = _aws_resource_status(cfg, ("ecr", "describe-repositories", "--repository-names", name), GENERIC_NOT_FOUND_RE)
+    if result["status"] != "exists": return result
+    repos = result["body"].get("repositories") or []
+    if not repos: return {"status": "not_found"}
+    tags_result = _aws_resource_status(cfg, ("ecr", "list-tags-for-resource", "--resource-arn", repos[0].get("repositoryArn", "")), GENERIC_NOT_FOUND_RE)
+    if tags_result["status"] != "exists": return tags_result
+    tags = {t["Key"]: t["Value"] for t in tags_result["body"].get("tags", [])}
+    return {"status": "exists"} if _tags_match_project(tags, cfg) else {"status": "owned_by_other"}
+
+def _check_ecs_cluster_exists(cfg, name):
+    result = _aws_resource_status(cfg, ("ecs", "describe-clusters", "--clusters", name, "--include", "TAGS"), GENERIC_NOT_FOUND_RE)
+    if result["status"] != "exists": return result
+    clusters = result["body"].get("clusters") or []
+    if not clusters: return {"status": "not_found"}
+    tags = {t["key"]: t["value"] for t in clusters[0].get("tags", [])}
+    return {"status": "exists"} if _tags_match_project(tags, cfg) else {"status": "owned_by_other"}
+
+def _check_rds_instance_exists(cfg, name):
+    result = _aws_resource_status(cfg, ("rds", "describe-db-instances", "--db-instance-identifier", name), RDS_NOT_FOUND_RE)
+    if result["status"] != "exists": return result
+    instances = result["body"].get("DBInstances") or []
+    if not instances: return {"status": "not_found"}
+    arn = instances[0].get("DBInstanceArn", "")
+    tags_result = _aws_resource_status(cfg, ("rds", "list-tags-for-resource", "--resource-name", arn), RDS_NOT_FOUND_RE)
+    if tags_result["status"] != "exists": return tags_result
+    tags = {t["Key"]: t["Value"] for t in tags_result["body"].get("TagList", [])}
+    return {"status": "exists"} if _tags_match_project(tags, cfg) else {"status": "owned_by_other"}
+
+def _check_eks_cluster_exists(cfg, name):
+    result = _aws_resource_status(cfg, ("eks", "describe-cluster", "--name", name), GENERIC_NOT_FOUND_RE)
+    if result["status"] != "exists": return result
+    tags = result["body"].get("cluster", {}).get("tags") or {}
+    return {"status": "exists"} if _tags_match_project(tags, cfg) else {"status": "owned_by_other"}
+
+def _check_lightsail_instance_exists(cfg, name):
+    result = _aws_resource_status(cfg, ("lightsail", "get-instance", "--instance-name", name), LIGHTSAIL_NOT_FOUND_RE)
+    if result["status"] != "exists": return result
+    instance = result["body"].get("instance", {})
+    tags = {(t.get("key") or t.get("Key")): (t.get("value") if "value" in t else t.get("Value")) for t in instance.get("tags", [])}
+    return {"status": "exists"} if _tags_match_project(tags, cfg) else {"status": "owned_by_other"}
+
+# Deliberately excludes any Terraform resource type with no AWS-enforced name
+# uniqueness and no deterministic, pre-output identifier: aws_instance/aws_eip (no
+# unique Name tag in the ec2 module - only generic default_tags; a second RunInstances
+# call creates a live, billable SECOND instance with no AWS-side conflict at all),
+# aws_apigatewayv2_api (CreateApi is not idempotent on name - a retry can wire up a
+# second, fully-functional duplicate API), aws_cloudfront_distribution and
+# aws_amplify_app (both have AWS-generated, not deterministic, IDs). For all of these,
+# "unknown_type" below correctly falls through to the existing apply_complete-based
+# retry logic unchanged - not improved by this fix, but not worsened either.
+RESOURCE_EXISTENCE_CHECKS = {
+    "aws_s3_bucket": _check_s3_bucket_exists,
+    "aws_iam_role": _check_iam_role_exists,
+    "aws_iam_policy": _check_iam_policy_exists,
+    "aws_dynamodb_table": _check_dynamodb_table_exists,
+    "aws_lambda_function": _check_lambda_function_exists,
+    "aws_ecr_repository": _check_ecr_repository_exists,
+    "aws_ecs_cluster": _check_ecs_cluster_exists,
+    "aws_db_instance": _check_rds_instance_exists,
+    "aws_eks_cluster": _check_eks_cluster_exists,
+    "aws_lightsail_instance": _check_lightsail_instance_exists,
+}
+
+def resource_existence_status(cfg, tf_type, name):
+    checker = RESOURCE_EXISTENCE_CHECKS.get(tf_type)
+    if checker is None: return {"status": "unknown_type"}
+    return checker(cfg, name)
+
 def _parse_apply_line(line):
     # Pure and side-effect-free on purpose: the live progress print and the final
     # classification both need the exact same parse, and this is independently
@@ -1656,7 +1798,7 @@ def _parse_apply_line(line):
         return {"kind": "diagnostic_error", "summary": diag.get("summary", "") or "", "detail": diag.get("detail", "") or ""}
     return None
 
-def _classify_apply_outcome(diagnostics, failed_resources, completed_resources, mutated, killed_by_timeout, timeout):
+def _classify_apply_outcome(cfg, diagnostics, failed_resources, completed_resources, incomplete_resources, mutated, killed_by_timeout, timeout):
     # Never printed/returned raw: every diagnostic string is dropped (not substituted)
     # if it matches the same PROTECTED secret-pattern check used everywhere else in
     # this file, exactly like the mechanism it replaces - see git history for the prior
@@ -1674,6 +1816,43 @@ def _classify_apply_outcome(diagnostics, failed_resources, completed_resources, 
                              "leave an orphaned Terraform state lock (no automatic lease/expiry on the remote state "
                              "backend); confirm no terraform process is actually still running before anyone "
                              "investigates further." + resume)}
+    # Root-cause fix (kalanestham): Terraform's own apply_complete/apply_errored event
+    # stream is not reliable ground truth for "did this actually touch AWS" - a resource
+    # can error in Terraform's eyes (or the process can die before any terminal event
+    # for it at all, hence including incomplete_resources, not just failed_resources)
+    # while AWS actually created it. Ask AWS directly, for every resource this attempt
+    # never confirmed, before any transient-retry decision below ever runs.
+    unconfirmed = failed_resources | incomplete_resources
+    if unconfirmed:
+        name = f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
+        for addr in sorted(unconfirmed):
+            tf_type = addr.split("[")[0].split(".")[0]
+            status = resource_existence_status(cfg, tf_type, name)
+            if status["status"] in ("not_found", "unknown_type"):
+                continue
+            if status["status"] == "exists":
+                return {"status": "failed", "retryable": False,
+                        "message": (f"AWS confirms {addr} (named {name}) already exists, even though Terraform "
+                                     "did not record a successful creation for it - never retrying automatically, "
+                                     "since that would attempt to create an already-existing resource. An "
+                                     "administrator must reconcile Terraform state manually (e.g. a reviewed "
+                                     "terraform import) before continuing; ADIE does not do this automatically.")}
+            if status["status"] == "owned_by_other":
+                return {"status": "failed", "retryable": False,
+                        "message": (f"A resource matching the expected name for {addr} ({name}) exists in AWS but "
+                                     "is not tagged as belonging to this project/environment - refusing to proceed "
+                                     "automatically. Confirm with an administrator what this resource actually is "
+                                     "before continuing.")}
+            if status["status"] == "permission_denied":
+                return {"status": "failed", "retryable": False,
+                        "message": (f"Could not verify whether {addr} already exists in AWS - this identity lacks "
+                                     "permission to check. An inconclusive result is never treated as \"safe to "
+                                     "retry\"; ask your administrator to grant the missing read-only permission, "
+                                     "then retry.")}
+            return {"status": "failed", "retryable": False,
+                    "message": (f"Could not verify whether {addr} already exists in AWS due to an unexpected "
+                                 "error during the check. Refusing to retry automatically; reconcile manually "
+                                 "before continuing.")}
     if TF_STATE_LOCK_RE.search(combined):
         detail = next((d for s, d in texts if d), "")
         return {"status": "failed", "retryable": False,
@@ -1775,7 +1954,11 @@ def _tf_apply_once(p, cfg, args, timeout):
     if not killed_by_timeout and proc.returncode == 0:
         checkpoint.update(status="COMPLETED", elapsed_seconds=int(time.monotonic()-start)); p.save("provision-progress.json", checkpoint)
         return {"status": "completed"}
-    outcome = _classify_apply_outcome(diagnostics, failed_resources, completed_resources, mutated, killed_by_timeout, timeout)
+    # A resource can also be left stuck at "running" with no terminal event at all (the
+    # process dies mid-create, e.g. a crash) - never silently dropped from the ambiguity
+    # check just because it never generated a clean apply_errored event.
+    incomplete_resources = {a for a, v in checkpoint["resources"].items() if v["status"] == "running"}
+    outcome = _classify_apply_outcome(cfg, diagnostics, failed_resources, completed_resources, incomplete_resources, mutated, killed_by_timeout, timeout)
     outcome["mutated"] = mutated
     checkpoint.update(status="FAILED", elapsed_seconds=int(time.monotonic()-start)); p.save("provision-progress.json", checkpoint)
     return outcome

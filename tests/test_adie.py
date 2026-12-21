@@ -2278,40 +2278,74 @@ class TestADIE(unittest.TestCase):
     def test_parse_apply_line_ignores_unknown_and_invalid(self):
         self.assertIsNone(adie._parse_apply_line("not json"))
         self.assertIsNone(adie._parse_apply_line(json.dumps({"type":"change_summary"})))
-    def test_classify_apply_outcome_extracts_resource_and_error_summary(self):
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
+    def test_classify_apply_outcome_extracts_resource_and_error_summary(self,_res):
         diagnostics=[{"summary":"Error creating S3 bucket: BucketAlreadyExists","detail":""}]
-        outcome=adie._classify_apply_outcome(diagnostics,{"aws_s3_bucket.site"},set(),False,False,2400)
+        outcome=adie._classify_apply_outcome(CFG,diagnostics,{"aws_s3_bucket.site"},set(),set(),False,False,2400)
         self.assertIn("aws_s3_bucket.site",outcome["message"]); self.assertIn("BucketAlreadyExists",outcome["message"])
-    def test_classify_apply_outcome_redacts_secret_like_summary(self):
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
+    def test_classify_apply_outcome_redacts_secret_like_summary(self,_res):
         diagnostics=[{"summary":"token AKIAABCDEFGHIJKLMNOP leaked","detail":""}]
-        outcome=adie._classify_apply_outcome(diagnostics,{"aws_s3_bucket.site"},set(),False,False,2400)
+        outcome=adie._classify_apply_outcome(CFG,diagnostics,{"aws_s3_bucket.site"},set(),set(),False,False,2400)
         self.assertNotIn("AKIAABCDEFGHIJKLMNOP",outcome["message"])
-    def test_classify_apply_outcome_includes_already_created_resources(self):
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
+    def test_classify_apply_outcome_includes_already_created_resources(self,_res):
         diagnostics=[{"summary":"some error","detail":""}]
-        outcome=adie._classify_apply_outcome(diagnostics,{"aws_s3_bucket.site"},{"aws_iam_role.app"},True,False,2400)
+        outcome=adie._classify_apply_outcome(CFG,diagnostics,{"aws_s3_bucket.site"},{"aws_iam_role.app"},set(),True,False,2400)
         self.assertIn("aws_iam_role.app",outcome["message"])
     def test_classify_apply_outcome_detects_state_lock(self):
         diagnostics=[{"summary":"Error acquiring the state lock","detail":"Lock Info:\n  ID: abc123\n  Who: jane@host"}]
-        outcome=adie._classify_apply_outcome(diagnostics,set(),set(),False,False,2400)
+        outcome=adie._classify_apply_outcome(CFG,diagnostics,set(),set(),set(),False,False,2400)
         self.assertFalse(outcome["retryable"]); self.assertIn("locked",outcome["message"]); self.assertIn("abc123",outcome["message"])
     def test_classify_apply_outcome_detects_credential_expiry(self):
         diagnostics=[{"summary":"ExpiredTokenException: token is expired","detail":""}]
-        outcome=adie._classify_apply_outcome(diagnostics,set(),set(),False,False,2400)
+        outcome=adie._classify_apply_outcome(CFG,diagnostics,set(),set(),set(),False,False,2400)
         self.assertTrue(outcome.get("credential_expired")); self.assertFalse(outcome["retryable"])
-    def test_classify_apply_outcome_transient_before_any_completion_is_retryable(self):
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
+    def test_classify_apply_outcome_transient_before_any_completion_is_retryable(self,_res):
         diagnostics=[{"summary":"ThrottlingException: Rate exceeded","detail":""}]
-        outcome=adie._classify_apply_outcome(diagnostics,{"aws_s3_bucket.site"},set(),False,False,2400)
+        outcome=adie._classify_apply_outcome(CFG,diagnostics,{"aws_s3_bucket.site"},set(),set(),False,False,2400)
         self.assertEqual(outcome["status"],"transient_retryable")
-    def test_classify_apply_outcome_does_not_retry_transient_after_a_completion(self):
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
+    def test_classify_apply_outcome_does_not_retry_transient_after_a_completion(self,_res):
         # The one correction from adversarial design review: a transient error on a
         # LATER resource, after an EARLIER one already reached apply_complete, must
         # never be auto-retried - real infrastructure has already been mutated.
         diagnostics=[{"summary":"ThrottlingException: Rate exceeded","detail":""}]
-        outcome=adie._classify_apply_outcome(diagnostics,{"aws_instance.app"},{"aws_security_group.app"},True,False,2400)
+        outcome=adie._classify_apply_outcome(CFG,diagnostics,{"aws_instance.app"},{"aws_security_group.app"},set(),True,False,2400)
         self.assertNotEqual(outcome["status"],"transient_retryable")
     def test_classify_apply_outcome_killed_by_timeout_never_retryable(self):
-        outcome=adie._classify_apply_outcome([],set(),set(),False,True,2400)
+        outcome=adie._classify_apply_outcome(CFG,[],set(),set(),set(),False,True,2400)
         self.assertFalse(outcome["retryable"]); self.assertIn("2400s",outcome["message"])
+
+    # --- Root-cause fix (kalanestham): AWS created the resource, Terraform didn't know -
+    def test_classify_apply_outcome_refuses_retry_when_resource_confirmed_exists(self):
+        with patch.object(adie,"resource_existence_status",return_value={"status":"exists"}):
+            outcome=adie._classify_apply_outcome(CFG,[],{"aws_s3_bucket.site"},set(),set(),False,False,2400)
+        self.assertFalse(outcome["retryable"]); self.assertIn("already exists",outcome["message"])
+    def test_classify_apply_outcome_refuses_retry_when_existence_check_inconclusive(self):
+        # An inconclusive check (permission denied, or any other unexpected error) must
+        # never be treated as "confirmed doesn't exist" - that is exactly the gap that
+        # would let a duplicate-creation retry through.
+        for status in ("permission_denied","check_failed","owned_by_other"):
+            with patch.object(adie,"resource_existence_status",return_value={"status":status}):
+                outcome=adie._classify_apply_outcome(CFG,[],{"aws_s3_bucket.site"},set(),set(),False,False,2400)
+            self.assertFalse(outcome["retryable"],status)
+    def test_classify_apply_outcome_includes_resources_still_running_at_exit(self):
+        # The process can die (crash/broken pipe) leaving a resource stuck at "running"
+        # with no apply_errored event at all - still checked, never silently dropped.
+        with patch.object(adie,"resource_existence_status",return_value={"status":"exists"}) as check:
+            outcome=adie._classify_apply_outcome(CFG,[],set(),set(),{"aws_s3_bucket.site"},False,False,2400)
+        check.assert_called_once_with(CFG,"aws_s3_bucket","adie-123456789012-demo-development")
+        self.assertIn("aws_s3_bucket.site",outcome["message"])
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
+    def test_classify_apply_outcome_unknown_type_falls_through_to_existing_logic(self,_res):
+        # aws_instance has no deterministic identifier (see RESOURCE_EXISTENCE_CHECKS'
+        # own comment) - "unknown_type" must not block the existing transient-retry path.
+        diagnostics=[{"summary":"ThrottlingException: Rate exceeded","detail":""}]
+        with patch.object(adie,"resource_existence_status",return_value={"status":"unknown_type"}):
+            outcome=adie._classify_apply_outcome(CFG,diagnostics,{"aws_instance.app"},set(),set(),False,False,2400)
+        self.assertEqual(outcome["status"],"transient_retryable")
 
     # --- tf_apply_monitored: orchestration glue (Popen mocked; no real subprocess) ---
     def test_tf_apply_monitored_streams_progress_and_writes_checkpoint(self):
@@ -2369,6 +2403,60 @@ class TestADIE(unittest.TestCase):
             with self.assertRaisesRegex(adie.Refusal,"exceeded the 0s limit"):
                 adie.tf_apply_monitored(self.p,CFG,"approved.tfplan",timeout=0)
         proc.kill.assert_called()
+    def test_tf_apply_monitored_reproduces_kalanestham_empty_result_incident(self):
+        # The exact reported incident: AWS successfully created the S3 bucket, but
+        # Terraform's own event stream never saw apply_complete for it ("empty result")
+        # - and the error text also happens to look transient, which under the old
+        # (rc10) logic alone would have retried and attempted to create it again.
+        lines=[json.dumps({"type":"apply_start","hook":{"resource":{"addr":"aws_s3_bucket.site"}}})+"\n",
+               json.dumps({"type":"apply_errored","hook":{"resource":{"addr":"aws_s3_bucket.site"}}})+"\n",
+               json.dumps({"type":"diagnostic","diagnostic":{"severity":"error","summary":"RequestTimeout: empty result"}})+"\n"]
+        proc=MagicMock(); proc.stdout=iter(lines); proc.pid=1; proc.returncode=1
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)), \
+             patch.object(adie.subprocess,"Popen",return_value=proc) as popen, \
+             patch.object(adie,"resource_existence_status",return_value={"status":"exists"}) as check:
+            with self.assertRaisesRegex(adie.Refusal,"already exists"):
+                adie.tf_apply_monitored(self.p,CFG,"approved.tfplan",timeout=60)
+        self.assertEqual(popen.call_count,1)  # never retried
+        check.assert_called_once_with(CFG,"aws_s3_bucket","adie-123456789012-demo-development")
+
+    # --- Resource existence verification: tri-state, never treats "inconclusive" as "safe" --
+    @patch.object(adie,"aws")
+    def test_aws_resource_status_exists(self,aws):
+        aws.return_value=MagicMock(returncode=0,stdout=json.dumps({"TagSet":[]}),stderr="")
+        result=adie._aws_resource_status(CFG,("s3api","get-bucket-tagging","--bucket","x"),adie.S3_NOT_FOUND_RE)
+        self.assertEqual(result["status"],"exists")
+    @patch.object(adie,"aws")
+    def test_aws_resource_status_not_found(self,aws):
+        aws.return_value=MagicMock(returncode=254,stdout="",stderr="An error occurred (NoSuchBucket): x")
+        result=adie._aws_resource_status(CFG,("s3api","get-bucket-tagging","--bucket","x"),adie.S3_NOT_FOUND_RE)
+        self.assertEqual(result["status"],"not_found")
+    @patch.object(adie,"aws")
+    def test_aws_resource_status_permission_denied(self,aws):
+        aws.return_value=MagicMock(returncode=254,stdout="",stderr="An error occurred (AccessDenied): x")
+        result=adie._aws_resource_status(CFG,("s3api","get-bucket-tagging","--bucket","x"),adie.S3_NOT_FOUND_RE)
+        self.assertEqual(result["status"],"permission_denied")
+    @patch.object(adie,"aws")
+    def test_aws_resource_status_check_failed_on_unrecognized_error(self,aws):
+        aws.return_value=MagicMock(returncode=254,stdout="",stderr="An error occurred (InternalFailure): x")
+        result=adie._aws_resource_status(CFG,("s3api","get-bucket-tagging","--bucket","x"),adie.S3_NOT_FOUND_RE)
+        self.assertEqual(result["status"],"check_failed")
+    def test_resource_existence_status_unknown_type(self):
+        self.assertEqual(adie.resource_existence_status(CFG,"aws_instance","x")["status"],"unknown_type")
+    @patch.object(adie,"aws")
+    def test_check_s3_bucket_exists_owned_by_other_when_tags_mismatch(self,aws):
+        aws.return_value=MagicMock(returncode=0,stdout=json.dumps({"TagSet":[{"Key":"ADIEProject","Value":"someone-else"},{"Key":"Environment","Value":"development"}]}),stderr="")
+        self.assertEqual(adie._check_s3_bucket_exists(CFG,"adie-123456789012-demo-development")["status"],"owned_by_other")
+    @patch.object(adie,"aws")
+    def test_check_s3_bucket_exists_confirmed_ours(self,aws):
+        aws.return_value=MagicMock(returncode=0,stdout=json.dumps({"TagSet":[{"Key":"ADIEProject","Value":"demo"},{"Key":"Environment","Value":"development"}]}),stderr="")
+        self.assertEqual(adie._check_s3_bucket_exists(CFG,"adie-123456789012-demo-development")["status"],"exists")
+    @patch.object(adie,"aws")
+    def test_check_ecs_cluster_exists_not_found_via_empty_body_not_error(self,aws):
+        # ECS describe-clusters returns HTTP 200 with an empty list for a missing
+        # cluster, not an error - must not be misread as "exists".
+        aws.return_value=MagicMock(returncode=0,stdout=json.dumps({"clusters":[]}),stderr="")
+        self.assertEqual(adie._check_ecs_cluster_exists(CFG,"x")["status"],"not_found")
 
     # --- Bounded failure recovery: narrow transient-error retry --------------------
     def test_run_retries_transient_aws_error_then_succeeds(self):
