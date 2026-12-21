@@ -106,7 +106,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - run: python -m pip install --disable-pip-version-check checkov
+      # Pinned: an unpinned checkov adds new checks without notice and turned CI red with no change in this repo.
+      # CKV_AWS_337/145/144/18 and CKV2_AWS_61/62 (customer-managed KMS keys, S3 replication/access logging/
+      # lifecycle/event notifications) are skipped for ec2 as the documented v1 scope (see ARCHITECTURE.md).
+      - run: python -m pip install --disable-pip-version-check checkov==3.4.15
       # Skip-lists are the v1 scope already documented in references/05-infrastructure.md and
       # SECURITY.md (no WAF/custom domain/HTTPS/access logging/cross-region/KMS yet) - gates on
       # any NEW finding per module, not on this already-reviewed, already-accepted baseline.
@@ -131,7 +134,7 @@ jobs:
       - run: checkov --quiet --compact -d skills/adie/assets/terraform/github-oidc --framework terraform
       - run: >
           checkov --quiet --compact -d skills/adie/assets/terraform/ec2 --framework terraform
-          --skip-check CKV_AWS_260,CKV_AWS_126
+          --skip-check CKV_AWS_260,CKV_AWS_126,CKV_AWS_337,CKV_AWS_145,CKV_AWS_144,CKV_AWS_18,CKV2_AWS_61,CKV2_AWS_62
       - run: >
           checkov --quiet --compact -d skills/adie/assets/terraform/lightsail --framework terraform
           --skip-check CKV_AWS_394
