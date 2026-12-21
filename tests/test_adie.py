@@ -2656,6 +2656,46 @@ class TestADIE(unittest.TestCase):
         aws.return_value=MagicMock(returncode=254,stdout="",stderr="An error occurred (InternalFailure): x")
         result=adie._aws_resource_status(CFG,("s3api","get-bucket-tagging","--bucket","x"),adie.S3_NOT_FOUND_RE)
         self.assertEqual(result["status"],"check_failed")
+    # --- First-apply existence check: must not dead-end every pattern -----------------
+    def test_every_pattern_resource_type_is_classified_for_existence_checks(self):
+        # Adding a pattern/resource type forces a decision: a checker, "safe without one"
+        # (idempotent config or AWS-enforced unique name), or knowingly fail-closed risk.
+        checked=set(adie.RESOURCE_EXISTENCE_CHECKS); safe=adie.SAFE_WITHOUT_EXISTENCE_CHECK; risky=adie.UNVERIFIABLE_DUPLICATE_RISK_TYPES
+        self.assertFalse(checked&safe); self.assertFalse(checked&risky); self.assertFalse(safe&risky)
+        for name,spec in adie.PATTERNS.items():
+            unclassified=spec["types"]-checked-safe-risky
+            self.assertFalse(unclassified,f"pattern {name!r}: unclassified resource types {sorted(unclassified)}")
+    def test_no_pattern_is_refused_on_its_first_apply_when_aws_has_nothing(self):
+        # Regression: the proactive check used to return "cannot independently verify" for
+        # any type without a checker, so tf-plan refused almost every pattern outright.
+        with patch.object(adie,"_aws_resource_status",return_value={"status":"not_found"}):
+            for name,spec in adie.PATTERNS.items():
+                addrs={f"{t}.x" for t in spec["types"]}
+                self.assertIsNone(adie._refuse_if_resources_not_confirmed_absent(CFG,addrs,prior_attempt=False),name)
+    def test_after_a_prior_attempt_only_duplicate_risk_types_still_refuse(self):
+        with patch.object(adie,"_aws_resource_status",return_value={"status":"not_found"}):
+            for t in adie.UNVERIFIABLE_DUPLICATE_RISK_TYPES:
+                self.assertRegex(adie._refuse_if_resources_not_confirmed_absent(CFG,{t+".x"},prior_attempt=True),"cannot independently verify")
+            safe={t+".x" for t in adie.SAFE_WITHOUT_EXISTENCE_CHECK}
+            self.assertIsNone(adie._refuse_if_resources_not_confirmed_absent(CFG,safe,prior_attempt=True))
+    def test_unclassified_type_always_fails_closed_even_on_first_apply(self):
+        self.assertRegex(adie._refuse_if_resources_not_confirmed_absent(CFG,{"aws_made_up.x"},prior_attempt=False),"cannot independently verify")
+    def test_existing_resource_still_refused_on_first_apply(self):
+        # A name collision with something already in AWS is caught regardless of attempt history.
+        with patch.object(adie,"resource_existence_status",return_value={"status":"exists"}):
+            self.assertRegex(adie._refuse_if_resources_not_confirmed_absent(CFG,{"aws_s3_bucket.site"},prior_attempt=False),"already exists")
+    def test_apply_attempted_before(self):
+        self.assertFalse(adie.apply_attempted_before(self.p))
+        self.p.stage("INFRA_REVIEW_READY"); self.assertFalse(adie.apply_attempted_before(self.p))
+        self.p.stage("PROVISIONING"); self.assertTrue(adie.apply_attempted_before(self.p))
+    def test_apply_attempted_before_detects_local_state_and_reconcile(self):
+        (self.root/"other").mkdir(); (self.root/"third").mkdir()
+        p2=adie.Project(self.root/"other"); p2.dir.mkdir(); p2.stage("PROVISION_RECONCILE_REQUIRED")
+        self.assertTrue(adie.apply_attempted_before(p2))
+        p3=adie.Project(self.root/"third"); p3.dir.mkdir(); p3.tf.mkdir(parents=True)
+        self.assertFalse(adie.apply_attempted_before(p3))
+        (p3.tf/"terraform.tfstate").write_text("{}",encoding="utf-8")
+        self.assertTrue(adie.apply_attempted_before(p3))
     def test_resource_existence_status_unknown_type(self):
         self.assertEqual(adie.resource_existence_status(CFG,"aws_instance","x")["status"],"unknown_type")
     @patch.object(adie,"aws")

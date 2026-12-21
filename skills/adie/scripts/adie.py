@@ -1828,7 +1828,7 @@ def prepare_tf_plan(p,cfg):
     # Catch this here, before a human ever types an approval for a plan that would be
     # refused anyway - provision() re-verifies this again, authoritatively, right before
     # the actual apply, so this is early friendly feedback, not the only guard.
-    refusal=_refuse_if_resources_not_confirmed_absent(cfg,set(changes))
+    refusal=_refuse_if_resources_not_confirmed_absent(cfg,set(changes),prior_attempt=apply_attempted_before(p))
     require(refusal is None,refusal or "")
     record={"kind":"infra","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),"files":verify_infra_inputs(pattern,p,cfg),"plan_file_sha256":filehash(p.tf/"approved.tfplan"),"changes":changes,"cost":plan["cost"],"created":now().isoformat()}
     p.save("infra-review.json",record); p.stage("INFRA_REVIEW_READY")
@@ -2261,12 +2261,65 @@ RESOURCE_EXISTENCE_CHECKS = {
     "aws_ce_anomaly_subscription": _check_anomaly_subscription_exists,
 }
 
+# Types with no existence checker that cannot leave a silent duplicate behind, so an
+# existence check would add nothing: either (a) a configuration attachment whose create is
+# an idempotent put/attach on a parent that is itself checked or ID-addressed (re-applying
+# overwrites the same settings), or (b) a named object whose name AWS (or the provider)
+# enforces as unique, so a second create FAILS LOUDLY with "already exists" instead of
+# producing a second live resource. Without this classification the proactive pre-apply
+# check refused nearly every pattern at the very first tf-plan, because most patterns
+# include at least one such type. A new type must be added here, to
+# RESOURCE_EXISTENCE_CHECKS, or knowingly left to fail closed - a test enforces that every
+# registered pattern type falls in exactly one bucket.
+SAFE_WITHOUT_EXISTENCE_CHECK = {
+    # (a) idempotent configuration on a parent
+    "aws_s3_bucket_versioning", "aws_s3_bucket_public_access_block", "aws_s3_bucket_ownership_controls",
+    "aws_s3_bucket_server_side_encryption_configuration", "aws_s3_bucket_policy",
+    "aws_iam_role_policy", "aws_iam_role_policy_attachment",
+    "aws_vpc_security_group_ingress_rule", "aws_vpc_security_group_egress_rule",
+    "aws_apigatewayv2_integration", "aws_apigatewayv2_route", "aws_apigatewayv2_stage",
+    "aws_lambda_alias", "aws_lambda_permission", "aws_ecs_task_definition",
+    "aws_lightsail_instance_public_ports", "aws_lightsail_static_ip_attachment",
+    "aws_acm_certificate_validation", "random_password",
+    # (b) AWS/provider-enforced unique name: a second create errors instead of duplicating
+    "aws_iam_instance_profile", "aws_security_group", "aws_lb", "aws_lb_target_group", "aws_lb_listener",
+    "aws_cloudwatch_log_group", "aws_ssm_parameter", "aws_ssm_document", "aws_db_subnet_group",
+    "aws_ecs_service", "aws_eks_node_group", "aws_cloudfront_origin_access_control",
+    "aws_lightsail_static_ip", "aws_route53_record", "aws_acm_certificate",
+    "mongodbatlas_project", "mongodbatlas_advanced_cluster", "mongodbatlas_database_user",
+    "mongodbatlas_project_ip_access_list",
+}
+
+# The genuinely unverifiable types: no AWS-enforced name uniqueness and no deterministic
+# pre-output identifier (see the comment above RESOURCE_EXISTENCE_CHECKS). A second create
+# SUCCEEDS, silently producing a second live, billable resource. These stay fail-closed
+# once an apply has been attempted before (see apply_attempted_before).
+UNVERIFIABLE_DUPLICATE_RISK_TYPES = {
+    "aws_instance", "aws_eip", "aws_apigatewayv2_api", "aws_cloudfront_distribution", "aws_amplify_app",
+}
+
 def resource_existence_status(cfg, tf_type, name):
     checker = RESOURCE_EXISTENCE_CHECKS.get(tf_type)
-    if checker is None: return {"status": "unknown_type"}
-    return checker(cfg, name)
+    if checker is not None: return checker(cfg, name)
+    if tf_type in SAFE_WITHOUT_EXISTENCE_CHECK: return {"status": "not_applicable"}
+    return {"status": "unknown_type"}
 
-def _refuse_if_resources_not_confirmed_absent(cfg, addresses):
+def apply_attempted_before(p):
+    # True once ADIE has ever started a terraform apply for this project (or local state
+    # exists). Only then can Terraform's empty state be out of sync with AWS - the
+    # "AWS created it, Terraform never recorded it" case the pre-apply check exists for.
+    # On a project's very first apply there is nothing to be out of sync with, so refusing
+    # an unverifiable type then is a permanent dead end with no benefit.
+    if (p.tf/"terraform.tfstate").exists(): return True
+    log=p.p("audit.jsonl")
+    if not log.is_file(): return False
+    for line in log.read_text(encoding="utf-8").splitlines():
+        try: event=json.loads(line).get("event")
+        except ValueError: continue
+        if event in ("PROVISIONING","PROVISION_RECONCILE_REQUIRED"): return True
+    return False
+
+def _refuse_if_resources_not_confirmed_absent(cfg, addresses, prior_attempt=True):
     # Shared by _classify_apply_outcome (reactive - checked after an apply attempt
     # already left these resources unconfirmed) and prepare_tf_plan/provision
     # (proactive - checked before every single apply attempt, including a fresh "tf-plan
@@ -2279,12 +2332,18 @@ def _refuse_if_resources_not_confirmed_absent(cfg, addresses):
     # absent in AWS (safe to proceed); otherwise a ready-to-raise message. The only
     # status that ever returns None is a conclusively verified "not_found" - every other
     # outcome, including "unknown_type", means never create this automatically.
+    # Exception (prior_attempt=False only, i.e. this project's first-ever apply, passed by
+    # prepare_tf_plan/provision): an unverifiable type is let through, because with no
+    # earlier attempt Terraform's empty state cannot be out of sync with AWS. The reactive
+    # caller (_classify_apply_outcome) always runs after an attempt, so it keeps the default.
     if not addresses: return None
     name = f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
     for addr in sorted(addresses):
         tf_type = addr.split("[")[0].split(".")[0]
         status = resource_existence_status(cfg, tf_type, name)
-        if status["status"] == "not_found":
+        if status["status"] in ("not_found", "not_applicable"):
+            continue
+        if status["status"] == "unknown_type" and not prior_attempt and tf_type in UNVERIFIABLE_DUPLICATE_RISK_TYPES:
             continue
         if status["status"] == "unknown_type":
             return (f"{addr} is a resource type ADIE cannot independently verify the existence of. Terraform's own "
@@ -2482,7 +2541,7 @@ def provision(p,cfg):
     # before the only call that actually mutates AWS - prepare_tf_plan already checked
     # this once, but time may have passed since tf-plan/approve, and this is the one
     # place every single apply attempt (fresh or resumed) must pass through regardless.
-    refusal=_refuse_if_resources_not_confirmed_absent(cfg,set(r["changes"]))
+    refusal=_refuse_if_resources_not_confirmed_absent(cfg,set(r["changes"]),prior_attempt=apply_attempted_before(p))
     require(refusal is None,refusal or "")
     consume(p,"infra"); p.stage("PROVISIONING")
     try:
