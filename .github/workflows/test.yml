@@ -35,7 +35,7 @@ jobs:
         with:
           terraform_version: '1.10.5'
           terraform_wrapper: false
-      - run: terraform fmt -check -diff skills/adie/assets/terraform/static skills/adie/assets/terraform/ecs skills/adie/assets/terraform/dynamodb skills/adie/assets/terraform/rds-postgres skills/adie/assets/terraform/lambda skills/adie/assets/terraform/github-oidc skills/adie/assets/terraform/ec2 skills/adie/assets/terraform/lightsail skills/adie/assets/terraform/amplify skills/adie/assets/terraform/mongodb-atlas skills/adie/assets/terraform/bedrock-access skills/adie/assets/terraform/eks
+      - run: terraform fmt -check -diff skills/adie/assets/terraform/static skills/adie/assets/terraform/ecs skills/adie/assets/terraform/dynamodb skills/adie/assets/terraform/rds-postgres skills/adie/assets/terraform/lambda skills/adie/assets/terraform/github-oidc skills/adie/assets/terraform/ec2 skills/adie/assets/terraform/lightsail skills/adie/assets/terraform/amplify skills/adie/assets/terraform/mongodb-atlas skills/adie/assets/terraform/bedrock-access skills/adie/assets/terraform/eks skills/adie/assets/terraform/cost-alerts
       - name: terraform validate (static)
         working-directory: skills/adie/assets/terraform/static
         run: |
@@ -98,6 +98,11 @@ jobs:
         run: |
           terraform init -backend=false -input=false
           terraform validate
+      - name: terraform validate (cost-alerts)
+        working-directory: skills/adie/assets/terraform/cost-alerts
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
@@ -132,6 +137,7 @@ jobs:
           --skip-check CKV_AWS_394
       - run: checkov --quiet --compact -d skills/adie/assets/terraform/amplify --framework terraform
       - run: checkov --quiet --compact -d skills/adie/assets/terraform/bedrock-access --framework terraform
+      - run: checkov --quiet --compact -d skills/adie/assets/terraform/cost-alerts --framework terraform
       # CKV_AWS_39 (fully-private endpoint): needs a VPN/bastion into the VPC, out of v1 scope.
       # CKV_AWS_58 (secrets encryption): no KMS yet, same documented v1-scope decision as elsewhere.
       # CKV_AWS_38 (public CIDR not 0.0.0.0/0): enforced for real by this module's own Terraform

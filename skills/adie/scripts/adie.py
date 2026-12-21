@@ -108,6 +108,23 @@ def bedrock_model_ids(value):
         require(bool(re.fullmatch(r"[a-z0-9]+(?:[.\-][a-z0-9:]+)+",m)),f"Invalid Bedrock model ID: {m}")
     return ids
 
+def alert_email_list(value):
+    emails=csv_list(value)
+    require(len(emails)<=10,"At most 10 alert email addresses are supported (AWS Budgets subscriber limit).")
+    for e in emails:
+        require(bool(re.fullmatch(r"[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,253}\.[A-Za-z]{2,}",e)),f"Invalid alert email address: {e}")
+    return emails
+
+def positive_usd(value):
+    try: v=float(value)
+    except (TypeError,ValueError): raise Refusal("Expected a positive dollar amount.")
+    require(0<v<1e7,"Expected a positive dollar amount below 10,000,000.")
+    return v
+
+def cost_alert_scope(value):
+    require(value in ("account","tags"),'Scope must be "account" or "tags".')
+    return str(value)
+
 def iam_policy_json(value):
     try: doc=json.loads(value)
     except ValueError: raise Refusal("--policy-file does not contain valid JSON.")
@@ -309,6 +326,16 @@ PATTERNS = {
         "required_vars": {"model_ids": (bedrock_model_ids, list)},
         "outputs": ("policy_arn", "policy_name"),
     },
+    "cost-alerts": {
+        "template": ASSETS / "terraform/cost-alerts/main.tf",
+        "types": {"aws_budgets_budget", "aws_ce_anomaly_monitor", "aws_ce_anomaly_subscription"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name, "monthly_limit_usd": cfg["monthly_limit"]},
+        "required_vars": {"alert_emails": (alert_email_list, list)},
+        "opt_vars": {"anomaly_threshold_usd": (positive_usd, float, 25.0), "scope": (cost_alert_scope, str, "account")},
+        "outputs": ("budget_name", "anomaly_monitor_arn", "anomaly_subscription_arn", "scope"),
+    },
     "eks": {
         "template": ASSETS / "terraform/eks/main.tf",
         "types": {"aws_iam_role", "aws_iam_role_policy_attachment", "aws_eks_cluster", "aws_eks_node_group"},
@@ -363,7 +390,7 @@ PATTERNS = {
 # whether an IAM Identity Center permission set's own ARN or its AWS-generated role ARN
 # is the correct trusted_principal_arns shape has not been checked against a real
 # Identity Center instance.
-EXECUTABLE_PATTERNS = {"static", "ecs", "dynamodb", "rds-postgres", "lambda", "github-oidc", "ec2", "lightsail", "amplify", "mongodb-atlas", "bedrock-access", "eks", "company-bootstrap", "terraform-state-bootstrap"}
+EXECUTABLE_PATTERNS = {"static", "ecs", "dynamodb", "rds-postgres", "lambda", "github-oidc", "ec2", "lightsail", "amplify", "mongodb-atlas", "bedrock-access", "eks", "company-bootstrap", "terraform-state-bootstrap", "cost-alerts"}
 
 # Per-pattern IAM actions needed to provision + verify-inventory it, derived directly from
 # that pattern's own PATTERNS["types"] resource set (one CreateX/PutX per resource, plus the
@@ -437,6 +464,14 @@ PATTERN_REQUIRED_ACTIONS = {
     "company-bootstrap": ["iam:CreatePolicy", "iam:CreateRole", "iam:PutRolePolicy", "iam:TagPolicy", "iam:TagRole",
                           "iam:GetPolicy", "iam:GetRole", "iam:GetPolicyVersion", "iam:GetRolePolicy"],
     "bedrock-access": ["iam:CreatePolicy", "iam:TagPolicy", "iam:GetPolicy"],
+    # Budgets: ViewBudget covers every Describe* the provider's read uses; ModifyBudget covers
+    # CreateBudget/CreateNotification/CreateSubscriber. NOT yet confirmed against a live
+    # apply (see docs/TEST-RESULTS.md) - a provider-internal call missing here would surface
+    # at preflight/apply, the same way company-bootstrap's iam:GetPolicyVersion once did.
+    "cost-alerts": ["budgets:ViewBudget", "budgets:ModifyBudget", "budgets:TagResource", "budgets:ListTagsForResource",
+                    "ce:CreateAnomalyMonitor", "ce:CreateAnomalySubscription", "ce:GetAnomalyMonitors",
+                    "ce:GetAnomalySubscriptions", "ce:TagResource", "ce:ListTagsForResource", "ce:ListCostAllocationTags",
+                    "tag:GetResources"],
     "eks": ["eks:CreateCluster", "eks:DescribeCluster", "eks:TagResource", "eks:CreateNodegroup", "eks:DescribeNodegroup",
             "eks:UpdateNodegroupConfig", "iam:CreateRole", "iam:GetRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole",
             "iam:TagRole", "ec2:DescribeSubnets", "ec2:DescribeVpcs", "ec2:DescribeRouteTables", "ec2:DescribeSecurityGroups"],
@@ -1618,7 +1653,7 @@ def plan_object(cfg, info, args):
         require(not info["scan_truncated"], "Discovery incomplete; inspect manually.")
         require(bool(set(info["frameworks"]) & {"Next.js","HTML","React","Vue","Angular","Vite"}),
                 "Amplify pattern refused: no supported frontend framework detected.")
-    if args.pattern in ("dynamodb","rds-postgres","lambda","mongodb-atlas","bedrock-access","eks"):
+    if args.pattern in ("dynamodb","rds-postgres","lambda","mongodb-atlas","bedrock-access","eks","cost-alerts"):
         require(cfg["mode"]=="new", "Existing infrastructure: guided only, no automatic adoption.")
         require(not info["scan_truncated"], "Discovery incomplete; inspect manually.")
     return {"config_fingerprint":fingerprint(cfg),"pattern":args.pattern,"recommendations":recommendation(info),
@@ -2167,6 +2202,39 @@ def _check_lightsail_instance_exists(cfg, name):
     tags = {(t.get("key") or t.get("Key")): (t.get("value") if "value" in t else t.get("Value")) for t in instance.get("tags", [])}
     return {"status": "exists"} if _tags_match_project(tags, cfg) else {"status": "owned_by_other"}
 
+BUDGETS_NOT_FOUND_RE = re.compile(r"NotFoundException")
+
+def _tag_list_to_dict(items):
+    return {t.get("Key"): t.get("Value") for t in (items or [])}
+
+def _check_budget_exists(cfg, name):
+    budget = f"{name}-monthly"
+    result = _aws_resource_status(cfg, ("budgets", "describe-budget", "--account-id", cfg["account_id"], "--budget-name", budget), BUDGETS_NOT_FOUND_RE)
+    if result["status"] != "exists": return result
+    arn = f"arn:aws:budgets::{cfg['account_id']}:budget/{budget}"
+    tags_result = _aws_resource_status(cfg, ("budgets", "list-tags-for-resource", "--resource-arn", arn), BUDGETS_NOT_FOUND_RE)
+    if tags_result["status"] != "exists": return tags_result
+    return {"status": "exists"} if _tags_match_project(_tag_list_to_dict(tags_result["body"].get("ResourceTags")), cfg) else {"status": "owned_by_other"}
+
+def _check_ce_named_resource_exists(cfg, list_args, list_key, name_key, arn_key, wanted_name):
+    # Cost Explorer anomaly monitors/subscriptions have no get-by-name call: list, match by
+    # exact name. A paginated (incomplete) listing that does not contain the name is
+    # inconclusive, never "not_found" - an inconclusive result must never permit a create.
+    result = _aws_resource_status(cfg, list_args, GENERIC_NOT_FOUND_RE)
+    if result["status"] != "exists": return result
+    match = next((x for x in result["body"].get(list_key) or [] if x.get(name_key) == wanted_name), None)
+    if match is None:
+        return {"status": "check_failed"} if result["body"].get("NextPageToken") else {"status": "not_found"}
+    tags_result = _aws_resource_status(cfg, ("ce", "list-tags-for-resource", "--resource-arn", match.get(arn_key, "")), GENERIC_NOT_FOUND_RE)
+    if tags_result["status"] != "exists": return tags_result
+    return {"status": "exists"} if _tags_match_project(_tag_list_to_dict(tags_result["body"].get("ResourceTags")), cfg) else {"status": "owned_by_other"}
+
+def _check_anomaly_monitor_exists(cfg, name):
+    return _check_ce_named_resource_exists(cfg, ("ce", "get-anomaly-monitors"), "AnomalyMonitors", "MonitorName", "MonitorArn", f"{name}-anomaly")
+
+def _check_anomaly_subscription_exists(cfg, name):
+    return _check_ce_named_resource_exists(cfg, ("ce", "get-anomaly-subscriptions"), "AnomalySubscriptions", "SubscriptionName", "SubscriptionArn", f"{name}-anomaly")
+
 # Deliberately excludes any Terraform resource type with no AWS-enforced name
 # uniqueness and no deterministic, pre-output identifier: aws_instance/aws_eip (no
 # unique Name tag in the ec2 module - only generic default_tags; a second RunInstances
@@ -2188,6 +2256,9 @@ RESOURCE_EXISTENCE_CHECKS = {
     "aws_db_instance": _check_rds_instance_exists,
     "aws_eks_cluster": _check_eks_cluster_exists,
     "aws_lightsail_instance": _check_lightsail_instance_exists,
+    "aws_budgets_budget": _check_budget_exists,
+    "aws_ce_anomaly_monitor": _check_anomaly_monitor_exists,
+    "aws_ce_anomaly_subscription": _check_anomaly_subscription_exists,
 }
 
 def resource_existence_status(cfg, tf_type, name):
@@ -2834,6 +2905,34 @@ def verify_bedrock_access_inventory(p,cfg):
     require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"Policy tags mismatch.")
     return inv
 
+def verify_cost_alerts_inventory(p,cfg):
+    inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
+    name=f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
+    require(inv["budget_name"]==f"{name}-monthly","Unexpected resource identifiers.")
+    for key in ("anomaly_monitor_arn","anomaly_subscription_arn"):
+        require(f":{cfg['account_id']}:" in inv[key],"Anomaly resource account mismatch.")
+    budget=aws(cfg,"budgets","describe-budget","--account-id",cfg["account_id"],"--budget-name",inv["budget_name"]).get("Budget",{})
+    require(budget.get("BudgetName")==inv["budget_name"],"Budget not found.")
+    require(float(budget.get("BudgetLimit",{}).get("Amount",-1))==float(cfg["monthly_limit"]),"Budget limit does not match the approved monthly limit.")
+    monitors=aws(cfg,"ce","get-anomaly-monitors","--monitor-arn-list",inv["anomaly_monitor_arn"]).get("AnomalyMonitors",[])
+    require(len(monitors)==1 and monitors[0].get("MonitorArn")==inv["anomaly_monitor_arn"],"Anomaly monitor not found.")
+    subs=aws(cfg,"ce","get-anomaly-subscriptions","--subscription-arn-list",inv["anomaly_subscription_arn"]).get("AnomalySubscriptions",[])
+    require(len(subs)==1 and inv["anomaly_monitor_arn"] in (subs[0].get("MonitorArnList") or []),"Anomaly subscription not found or not attached to the monitor.")
+    return inv
+
+def prepare_cost_alerts(p,cfg,**opts):
+    # scope=tags filters on the ADIEProject cost-allocation tag, which AWS only honors once
+    # it has been activated in the Billing console. If it is not active the budget would
+    # report $0 forever and never alert - a silent failure, worse than no budget at all - so
+    # refuse here, before anything is planned or approved, rather than warn after the fact.
+    if opts.get("scope","account")=="tags":
+        identity(cfg)
+        active=aws(cfg,"ce","list-cost-allocation-tags","--tag-keys","ADIEProject","--status","Active").get("CostAllocationTags",[])
+        require(bool(active),"scope=tags needs the ADIEProject cost-allocation tag to be ACTIVE in AWS Billing (Billing console > "
+                "Cost allocation tags > activate ADIEProject; it appears there up to 24 hours after the first tagged resource exists). "
+                "Until then this budget would show $0 and never alert. Use the default --scope account, or activate the tag and retry.")
+    return prepare_infra("cost-alerts",p,cfg,**opts)
+
 def verify_eks_inventory(p,cfg):
     inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
     name=f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
@@ -2996,6 +3095,7 @@ INVENTORY_VERIFIERS = {
     "ec2": verify_ec2_inventory, "lightsail": verify_lightsail_inventory, "amplify": verify_amplify_inventory,
     "github-oidc": verify_github_oidc_inventory, "mongodb-atlas": verify_mongodb_atlas_inventory,
     "bedrock-access": verify_bedrock_access_inventory, "eks": verify_eks_inventory,
+    "cost-alerts": verify_cost_alerts_inventory,
     "company-bootstrap": verify_company_bootstrap_inventory,
     "terraform-state-bootstrap": verify_terraform_state_bootstrap_inventory,
 }
@@ -3766,7 +3866,7 @@ def parser():
     x=sub.add_parser("update")
     x.add_argument("--monthly-limit",type=float,default=None); x.add_argument("--state-bucket",default=None)
     x.add_argument("--company-role-arn",default=None); x.add_argument("--repository",default=None)
-    x=sub.add_parser("plan"); x.add_argument("--pattern",choices=["static","ecs","dynamodb","rds-postgres","lambda","github-oidc","ec2","lightsail","amplify","mongodb-atlas","bedrock-access","eks","company-bootstrap","terraform-state-bootstrap","guided"],required=True); x.add_argument("--estimate",type=float,required=True); x.add_argument("--priced-on",required=True); x.add_argument("--source",required=True); x.add_argument("--assumptions",required=True)
+    x=sub.add_parser("plan"); x.add_argument("--pattern",choices=["static","ecs","dynamodb","rds-postgres","lambda","github-oidc","ec2","lightsail","amplify","mongodb-atlas","bedrock-access","eks","cost-alerts","company-bootstrap","terraform-state-bootstrap","guided"],required=True); x.add_argument("--estimate",type=float,required=True); x.add_argument("--priced-on",required=True); x.add_argument("--source",required=True); x.add_argument("--assumptions",required=True)
     x=sub.add_parser("prepare-static"); x.add_argument("--spa",action="store_true")
     x.add_argument("--domain-name",default=""); x.add_argument("--hosted-zone-id",default="")
     x=sub.add_parser("prepare-ecs")
@@ -3805,6 +3905,8 @@ def parser():
     x.add_argument("--name",required=True); x.add_argument("--credentials-file",default="")
     x=sub.add_parser("remove-secret"); x.add_argument("--name",required=True)
     x=sub.add_parser("prepare-bedrock-access"); x.add_argument("--model-ids",required=True)
+    x=sub.add_parser("prepare-cost-alerts"); x.add_argument("--alert-emails",required=True)
+    x.add_argument("--anomaly-threshold-usd",default="25"); x.add_argument("--scope",choices=["account","tags"],default="account")
     x=sub.add_parser("prepare-eks")
     x.add_argument("--subnet-ids",required=True); x.add_argument("--cluster-endpoint-public-access-cidrs",required=True)
     x.add_argument("--instance-types",default="t3.medium"); x.add_argument("--desired-size",type=int,default=2)
@@ -3933,6 +4035,8 @@ def main(argv=None):
                 with p.lock(): result=prepare_infra("mongodb-atlas",p,c,org_id=a.org_id,atlas_region=a.atlas_region,allowed_cidr=a.allowed_cidr,db_username=a.db_username,db_name=a.db_name)
             elif a.cmd=="prepare-bedrock-access":
                 with p.lock(): result=prepare_infra("bedrock-access",p,c,model_ids=a.model_ids)
+            elif a.cmd=="prepare-cost-alerts":
+                with p.lock(): result=prepare_cost_alerts(p,c,alert_emails=a.alert_emails,anomaly_threshold_usd=a.anomaly_threshold_usd,scope=a.scope)
             elif a.cmd=="prepare-eks":
                 with p.lock(): result=prepare_infra("eks",p,c,subnet_ids=a.subnet_ids,
                                                      cluster_endpoint_public_access_cidrs=a.cluster_endpoint_public_access_cidrs,
