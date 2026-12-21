@@ -24,7 +24,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc14"
+VERSION = "2.0.0-rc15"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -368,7 +368,7 @@ PATTERN_REQUIRED_ACTIONS = {
                "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutBucketPolicy", "s3:GetBucketPolicy",
                "cloudfront:CreateOriginAccessControl", "cloudfront:CreateDistribution", "cloudfront:TagResource", "cloudfront:GetDistribution",
                "acm:RequestCertificate", "acm:DescribeCertificate", "acm:AddTagsToCertificate",
-               "route53:ChangeResourceRecordSets", "route53:GetHostedZone", "route53:ListResourceRecordSets", "tag:GetResources"],
+               "route53:ChangeResourceRecordSets", "route53:GetChange", "route53:GetHostedZone", "route53:ListResourceRecordSets", "tag:GetResources"],
     "ecs": ["ecr:CreateRepository", "ecr:TagResource", "ecr:DescribeRepositories", "ecr:DescribeImages", "ecr:ListTagsForResource",
             "logs:CreateLogGroup", "logs:TagLogGroup", "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy",
             "iam:PassRole", "iam:TagRole", "iam:GetRole", "ecs:CreateCluster", "ecs:TagResource", "ecs:DescribeClusters",
@@ -407,7 +407,7 @@ PATTERN_REQUIRED_ACTIONS = {
             "s3:CreateBucket", "s3:ListBucket", "s3:HeadBucket", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
             "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutObject",
             "ssm:CreateDocument", "ssm:DescribeDocument", "ssm:AddTagsToResource", "ssm:SendCommand", "ssm:GetCommandInvocation",
-            "ssm:PutParameter", "route53:ChangeResourceRecordSets", "route53:GetHostedZone", "route53:ListResourceRecordSets"],
+            "ssm:PutParameter", "route53:ChangeResourceRecordSets", "route53:GetChange", "route53:GetHostedZone", "route53:ListResourceRecordSets"],
     "lightsail": ["lightsail:CreateInstances", "lightsail:GetInstance", "lightsail:TagResource", "lightsail:OpenInstancePublicPorts",
                   "lightsail:AllocateStaticIp", "lightsail:AttachStaticIp", "lightsail:StopInstance", "lightsail:StartInstance",
                   "lightsail:CreateInstanceSnapshot", "lightsail:GetInstanceMetricData"],
@@ -454,6 +454,13 @@ del _action, _actions
 # additions. Added individually to the three S3-bucket-creating patterns (static, ec2,
 # terraform-state-bootstrap) above, not via the universal-injection loop, since no other
 # pattern needs it.
+#
+# route53:GetChange (kalanestham follow-up): both static and ec2 create aws_route53_record
+# resources (confirmed by reading their actual main.tf) - after ChangeResourceRecordSets,
+# the Terraform AWS provider waits for the DNS change to propagate by polling GetChange on
+# the returned change ID, a separate, provider-internal call from anything ADIE itself
+# invokes, and well documented in AWS's own Route53 IAM policy examples for exactly this
+# "managed via infrastructure as code" use case. Added to both patterns above.
 
 def preflight_permissions(cfg, pattern):
     # Read-only (iam:SimulatePrincipalPolicy mutates nothing); the real authorization
@@ -529,10 +536,16 @@ def company_bootstrap_pattern_list(value):
 
 def derive_boundary_actions(pattern_names):
     # Union of exactly what the selected patterns' own registered action lists say they
-    # need, plus the two read-only actions every company-role session uses regardless of
-    # pattern (identity check, preflight simulation) - never hand-typed, so this can't
-    # silently drift from PATTERN_REQUIRED_ACTIONS as patterns are added or change.
-    actions = set().union(*(PATTERN_REQUIRED_ACTIONS.get(n, []) for n in pattern_names)) | {"sts:GetCallerIdentity", "iam:SimulatePrincipalPolicy"}
+    # need, plus the read-only actions every company-role session uses regardless of
+    # pattern - never hand-typed, so this can't silently drift from
+    # PATTERN_REQUIRED_ACTIONS as patterns are added or change.
+    # s3:ListBucket/s3:HeadBucket (kalanestham, confirmed blocker): maybe_adopt_state_bucket's
+    # HeadBucket call runs at the top of every project-scoped command regardless of which
+    # patterns this role was bootstrapped for - a role bootstrapped for e.g. dynamodb/ecs
+    # alone would never get it from the per-pattern lists, so the state bucket would never
+    # auto-adopt for that role on any staging/production deploy, silently, forever.
+    actions = set().union(*(PATTERN_REQUIRED_ACTIONS.get(n, []) for n in pattern_names)) | \
+              {"sts:GetCallerIdentity", "iam:SimulatePrincipalPolicy", "s3:ListBucket", "s3:HeadBucket"}
     return sorted(actions)
 
 def discover_company_role(cfg):
@@ -596,6 +609,9 @@ def resync_plan_fingerprint(p, cfg):
     except Refusal: return
     p.save("plan.json", {**plan, "config_fingerprint": fingerprint(cfg)})
 
+S3_HEAD_BUCKET_NOT_FOUND_RE = re.compile(r"NoSuchBucket|\(404\)")
+S3_HEAD_BUCKET_FORBIDDEN_RE = re.compile(r"AccessDenied(?:Exception)?|is not authorized to perform|\(403\)")
+
 def maybe_adopt_state_bucket(p, cfg):
     # Root-cause fix (company-bootstrap boundary completeness audit): onboarding_status
     # could already DISCOVER a provisioned state bucket read-only, but nothing ever
@@ -605,13 +621,29 @@ def maybe_adopt_state_bucket(p, cfg):
     # typed), one read-only s3api head-bucket call. Irrelevant for development (local
     # state is fine there - see 01-safety.md), so skipped entirely when not needed.
     # Never overrides an explicitly-configured bucket; best-effort, never raises - a
-    # failed discovery just means "unchanged," not an error.
+    # genuinely missing bucket just means "unchanged," not an error.
+    #
+    # Root-cause fix (kalanestham, confirmed blocker): `aws()` with its default
+    # check=True raises a generic Refusal with no stderr detail at all (deliberately -
+    # raw stderr can carry secrets), so the old bare try/except here could not tell
+    # "bucket doesn't exist yet" (expected, fine to skip silently) apart from a real
+    # permission gap (AccessDenied) - both looked identical: "unchanged," with zero
+    # visible signal why auto-adoption never happens. HeadBucket is also a bodyless HEAD
+    # call, so AWS can't attach a named error code to it even when it wants to - a real
+    # AccessDenied here surfaces as a bare "(403)" status, not the "AccessDenied" text
+    # every other S3 call in this file returns; NoSuchBucket is likewise sometimes just
+    # "(404)". check=False + these HeadBucket-specific regexes classify the two cases:
+    # a conclusive not-found stays silent (the common, expected case); anything else
+    # (a permission gap or any other unexpected failure) is now logged, not swallowed.
     if cfg.get("state_bucket") or cfg.get("environment") == "development":
         return cfg
     name = f"adie-{cfg['account_id']}-tfstate-{cfg['environment']}"
-    try:
-        aws(cfg, "s3api", "head-bucket", "--bucket", name, "--expected-bucket-owner", cfg["account_id"])
-    except Refusal:
+    proc = aws(cfg, "s3api", "head-bucket", "--bucket", name, "--expected-bucket-owner", cfg["account_id"], check=False)
+    if proc.returncode != 0:
+        stderr = proc.stderr or ""
+        if not S3_HEAD_BUCKET_NOT_FOUND_RE.search(stderr):
+            reason = "permission denied" if S3_HEAD_BUCKET_FORBIDDEN_RE.search(stderr) else "an unexpected error checking for it"
+            p.log("STATE_BUCKET_AUTO_ADOPT_SKIPPED", state_bucket=name, reason=reason)
         return cfg
     updated = validate_config({**cfg, "state_bucket": name})
     p.save("project.json", updated)

@@ -3302,7 +3302,21 @@ class TestADIE(unittest.TestCase):
         for pattern in ("static","ec2","terraform-state-bootstrap"):
             actions=adie.derive_boundary_actions([pattern])
             self.assertIn("s3:ListBucket",actions,pattern); self.assertIn("s3:HeadBucket",actions,pattern)
-        self.assertNotIn("s3:ListBucket",adie.derive_boundary_actions(["ecs"]))
+    def test_derive_boundary_actions_grants_s3_listbucket_universally_not_just_s3_patterns(self):
+        # rc15 fix (kalanestham, confirmed blocker): maybe_adopt_state_bucket's HeadBucket
+        # call runs at the top of EVERY project-scoped command regardless of which patterns
+        # this role was bootstrapped for - a role bootstrapped for e.g. dynamodb/ecs alone
+        # would never get s3:ListBucket from the per-pattern lists, so its state bucket
+        # would never auto-adopt on any staging/production deploy for that role, silently.
+        for pattern in ("ecs","dynamodb","lambda"):
+            actions=adie.derive_boundary_actions([pattern])
+            self.assertIn("s3:ListBucket",actions,pattern); self.assertIn("s3:HeadBucket",actions,pattern)
+    def test_derive_boundary_actions_covers_route53_getchange_waiter(self):
+        # Terraform's AWS provider waits for DNS-change propagation after
+        # ChangeResourceRecordSets by polling route53:GetChange on the returned change ID -
+        # a provider-internal call, separate from anything ADIE itself invokes.
+        for pattern in ("static","ec2"):
+            self.assertIn("route53:GetChange",adie.derive_boundary_actions([pattern]),pattern)
     def test_derive_boundary_actions_is_sorted_and_deduplicated(self):
         actions=adie.derive_boundary_actions(["ecs","lambda"])
         self.assertEqual(actions,sorted(set(actions)))
@@ -3759,19 +3773,41 @@ class TestADIE(unittest.TestCase):
         self.assertIn("ec2:DescribeSecurityGroups",adie.PATTERN_REQUIRED_ACTIONS["eks"])
 
     # --- rc9: state bucket auto-adoption, mirroring maybe_adopt_company_role --------
-    @patch.object(adie,"aws",return_value={})
+    @patch.object(adie,"aws",return_value=MagicMock(returncode=0))
     def test_maybe_adopt_state_bucket_adopts_newly_available_bucket(self,_aws):
         cfg={**CFG,"environment":"staging"}
         updated=adie.maybe_adopt_state_bucket(self.p,cfg)
         expected="adie-123456789012-tfstate-staging"
         self.assertEqual(updated["state_bucket"],expected)
         self.assertEqual(self.p.get("project.json")["state_bucket"],expected)
-    @patch.object(adie,"aws",side_effect=adie.Refusal("aws command failed (code 254)."))
+    @patch.object(adie,"aws",return_value=MagicMock(returncode=254,stderr="An error occurred (404) when calling the HeadBucket operation: Not Found"))
     def test_maybe_adopt_state_bucket_noop_when_not_found(self,_aws):
         cfg={**CFG,"environment":"staging"}
         updated=adie.maybe_adopt_state_bucket(self.p,cfg)
         self.assertEqual(updated,cfg)
         self.assertFalse(self.p.get("project.json").get("state_bucket"))
+        self.assertFalse(self.p.p("audit.jsonl").exists())  # the common case stays silent, not just non-raising
+    @patch.object(adie,"aws",return_value=MagicMock(returncode=254,stderr="An error occurred (403) when calling the HeadBucket operation: Forbidden"))
+    def test_maybe_adopt_state_bucket_logs_visible_warning_on_permission_denied(self,_aws):
+        # rc15 fix (kalanestham, confirmed blocker): a real AccessDenied here used to be
+        # completely indistinguishable from "bucket doesn't exist yet" - both silently
+        # returned the unchanged cfg with zero signal why auto-adoption never happens.
+        # HeadBucket is a bodyless HEAD call, so even a genuine AccessDenied surfaces as a
+        # bare "(403)" status, never the "AccessDenied" text every other S3 call returns.
+        cfg={**CFG,"environment":"staging"}
+        updated=adie.maybe_adopt_state_bucket(self.p,cfg)
+        self.assertEqual(updated,cfg)
+        self.assertFalse(self.p.get("project.json").get("state_bucket"))
+        events=[e for e in adie.read_jsonl(self.p.p("audit.jsonl")) if e.get("event")=="STATE_BUCKET_AUTO_ADOPT_SKIPPED"]
+        self.assertEqual(len(events),1)
+        self.assertEqual(events[0]["reason"],"permission denied")
+    @patch.object(adie,"aws",return_value=MagicMock(returncode=254,stderr="An error occurred (500) when calling the HeadBucket operation: InternalError"))
+    def test_maybe_adopt_state_bucket_logs_visible_warning_on_unexpected_error(self,_aws):
+        cfg={**CFG,"environment":"staging"}
+        updated=adie.maybe_adopt_state_bucket(self.p,cfg)
+        self.assertEqual(updated,cfg)
+        events=[e for e in adie.read_jsonl(self.p.p("audit.jsonl")) if e.get("event")=="STATE_BUCKET_AUTO_ADOPT_SKIPPED"]
+        self.assertEqual(events[0]["reason"],"an unexpected error checking for it")
     @patch.object(adie,"aws")
     def test_maybe_adopt_state_bucket_noop_when_already_configured(self,aws):
         cfg={**CFG,"environment":"staging","state_bucket":"adie-123456789012-tfstate-staging"}
@@ -3781,7 +3817,7 @@ class TestADIE(unittest.TestCase):
     def test_maybe_adopt_state_bucket_noop_for_development(self,aws):
         updated=adie.maybe_adopt_state_bucket(self.p,CFG)
         self.assertEqual(updated,CFG); aws.assert_not_called()
-    @patch.object(adie,"aws",return_value={})
+    @patch.object(adie,"aws",return_value=MagicMock(returncode=0))
     def test_maybe_adopt_state_bucket_resyncs_existing_plan_fingerprint(self,_aws):
         cfg={**CFG,"environment":"staging"}
         plan=adie.plan_object(cfg,adie.inspect(self.root),args())
@@ -3797,7 +3833,7 @@ class TestADIE(unittest.TestCase):
         self.p.save("plan.json",plan)
         def fake_aws(c,*cmd,**kw):
             if cmd[:2]==("iam","get-role"): raise adie.Refusal("aws command failed (code 254).")
-            if cmd[:2]==("s3api","head-bucket"): return {}
+            if cmd[:2]==("s3api","head-bucket"): return MagicMock(returncode=0)
             raise AssertionError("unexpected call: "+str(cmd))
         aws.side_effect=fake_aws
         captured=io.StringIO()
