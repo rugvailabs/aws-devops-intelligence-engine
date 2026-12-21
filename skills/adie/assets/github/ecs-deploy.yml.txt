@@ -1,6 +1,7 @@
 # REVIEW-ONLY TEMPLATE. Rename to .github/workflows/adie-ecs-@ENV@.yml only after administrator review.
 # Pinned official action releases; review/update SHA and runner compatibility before enabling.
 # Builds/pushes nothing: deploys an already-built, already-scanned, immutable image digest only.
+# For a workflow that also builds, scans and pushes the image on every push, render with --auto-deploy.
 # Convention: your separate build job tags/pushes to this ECR repo keyed by commit SHA, then passes
 # the resulting sha256 digest here - never a mutable tag. Role must be scoped to no more than:
 # ecr:DescribeImages, ecs:DescribeClusters, ecs:DescribeServices, ecs:DescribeTaskDefinition,
