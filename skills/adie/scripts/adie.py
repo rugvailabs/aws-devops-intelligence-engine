@@ -24,7 +24,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc16"
+VERSION = "2.0.0-rc17"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -372,7 +372,7 @@ EXECUTABLE_PATTERNS = {"static", "ecs", "dynamodb", "rds-postgres", "lambda", "g
 # terraform apply would hit AccessDenied partway through. mongodb-atlas uses the Atlas
 # provider's own API-key auth, not AWS IAM at all - deliberately empty, not an oversight.
 PATTERN_REQUIRED_ACTIONS = {
-    "static": ["s3:CreateBucket", "s3:ListBucket", "s3:HeadBucket", "s3:PutBucketTagging", "s3:GetBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
+    "static": ["s3:CreateBucket", "s3:ListBucket", "s3:PutBucketTagging", "s3:GetBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
                "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutBucketPolicy", "s3:GetBucketPolicy",
                "cloudfront:CreateOriginAccessControl", "cloudfront:CreateDistribution", "cloudfront:TagResource", "cloudfront:GetDistribution",
                "acm:RequestCertificate", "acm:DescribeCertificate", "acm:AddTagsToCertificate",
@@ -412,7 +412,7 @@ PATTERN_REQUIRED_ACTIONS = {
             # it; s3:PutObject/ssm:SendCommand/ssm:GetCommandInvocation are what the
             # *operator* needs at release time (the instance's own role is separate,
             # see the Terraform module's aws_iam_role_policy.instance_artifacts).
-            "s3:CreateBucket", "s3:ListBucket", "s3:HeadBucket", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
+            "s3:CreateBucket", "s3:ListBucket", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
             "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutObject",
             "ssm:CreateDocument", "ssm:DescribeDocument", "ssm:AddTagsToResource", "ssm:SendCommand", "ssm:GetCommandInvocation",
             "ssm:PutParameter", "route53:ChangeResourceRecordSets", "route53:GetChange", "route53:GetHostedZone", "route53:ListResourceRecordSets"],
@@ -425,7 +425,7 @@ PATTERN_REQUIRED_ACTIONS = {
     "eks": ["eks:CreateCluster", "eks:DescribeCluster", "eks:TagResource", "eks:CreateNodegroup", "eks:DescribeNodegroup",
             "eks:UpdateNodegroupConfig", "iam:CreateRole", "iam:GetRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole",
             "iam:TagRole", "ec2:DescribeSubnets", "ec2:DescribeVpcs", "ec2:DescribeRouteTables", "ec2:DescribeSecurityGroups"],
-    "terraform-state-bootstrap": ["s3:CreateBucket", "s3:ListBucket", "s3:HeadBucket", "s3:PutBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
+    "terraform-state-bootstrap": ["s3:CreateBucket", "s3:ListBucket", "s3:PutBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
                                   "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutBucketPolicy", "s3:GetBucketPolicy",
                                   "s3:GetBucketTagging"],
 }
@@ -454,12 +454,17 @@ del _action, _actions
 # to confirm create-propagation right after CreateBucket, and again on every subsequent
 # plan/refresh for the resource's whole lifetime - which is a separate API call from
 # anything ADIE itself ever invokes (_check_s3_bucket_exists uses GetBucketTagging, not
-# HeadBucket). AWS's own S3 API reference documents HeadBucket as authorized via the
-# s3:ListBucket permission; some IAM tooling also recognizes a distinct s3:HeadBucket
-# action string. Both are added (both read-only, no least-privilege cost) since which one
-# a given AWS/provider version actually checks was not independently verified against a
-# live account - flagged, not assumed, same as this file's other unverified-but-safe
-# additions. Added individually to the three S3-bucket-creating patterns (static, ec2,
+# HeadBucket). Confirmed directly against AWS's own documentation (the HeadBucket API
+# reference and the S3 entry in the IAM Service Authorization Reference, both consistent):
+# HeadBucket is authorized via the s3:ListBucket permission ONLY - there is no separate
+# "s3:HeadBucket" IAM action in AWS's own action catalog at all. An earlier draft of this
+# fix also added a literal "s3:HeadBucket" string on the mistaken assumption that some IAM
+# tooling recognizes it; corrected after verification, since a non-existent action name
+# passed to iam:SimulatePrincipalPolicy comes back implicitly denied for every identity
+# (nothing can match an action IAM doesn't register), which would have made
+# preflight_permissions spuriously fail this exact check for every identity, including a
+# full administrator - the precise false-blocker this mechanism exists to prevent. Added
+# individually to the three S3-bucket-creating patterns (static, ec2,
 # terraform-state-bootstrap) above, not via the universal-injection loop, since no other
 # pattern needs it.
 #
@@ -547,13 +552,13 @@ def derive_boundary_actions(pattern_names):
     # need, plus the read-only actions every company-role session uses regardless of
     # pattern - never hand-typed, so this can't silently drift from
     # PATTERN_REQUIRED_ACTIONS as patterns are added or change.
-    # s3:ListBucket/s3:HeadBucket (kalanestham, confirmed blocker): maybe_adopt_state_bucket's
-    # HeadBucket call runs at the top of every project-scoped command regardless of which
-    # patterns this role was bootstrapped for - a role bootstrapped for e.g. dynamodb/ecs
-    # alone would never get it from the per-pattern lists, so the state bucket would never
+    # s3:ListBucket (kalanestham, confirmed blocker): maybe_adopt_state_bucket's HeadBucket
+    # call runs at the top of every project-scoped command regardless of which patterns
+    # this role was bootstrapped for - a role bootstrapped for e.g. dynamodb/ecs alone
+    # would never get it from the per-pattern lists, so the state bucket would never
     # auto-adopt for that role on any staging/production deploy, silently, forever.
     actions = set().union(*(PATTERN_REQUIRED_ACTIONS.get(n, []) for n in pattern_names)) | \
-              {"sts:GetCallerIdentity", "iam:SimulatePrincipalPolicy", "s3:ListBucket", "s3:HeadBucket"}
+              {"sts:GetCallerIdentity", "iam:SimulatePrincipalPolicy", "s3:ListBucket"}
     return sorted(actions)
 
 def discover_company_role(cfg):
@@ -645,6 +650,22 @@ def maybe_adopt_state_bucket(p, cfg):
     # (a permission gap or any other unexpected failure) is now logged, not swallowed.
     if cfg.get("state_bucket") or cfg.get("environment") == "development":
         return cfg
+    # Root-cause fix (confirmed gap): terraform-state-bootstrap creates the very bucket
+    # this function would otherwise adopt - it always runs as local state for itself
+    # (see prepare_infra's own comment on this exact invariant), regardless of the
+    # project's declared --environment. Without this guard, the first command run on
+    # this same project after its own provision() succeeds would adopt its own just-
+    # created bucket into its own project.json; if its .tf directory were ever
+    # regenerated afterward, prepare_infra would then wire a REMOTE backend pointing
+    # this project's own state at the very bucket it manages - permanently
+    # contradicting that invariant rather than permanently preventing it. Best-effort:
+    # an unreadable/missing plan.json (e.g. before the project's first `plan` call)
+    # just means "pattern not yet known," never an error here.
+    try:
+        if p.get("plan.json").get("pattern") == "terraform-state-bootstrap":
+            return cfg
+    except Refusal:
+        pass
     name = f"adie-{cfg['account_id']}-tfstate-{cfg['environment']}"
     proc = aws(cfg, "s3api", "head-bucket", "--bucket", name, "--expected-bucket-owner", cfg["account_id"], check=False)
     if proc.returncode != 0:

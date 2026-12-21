@@ -3370,14 +3370,17 @@ class TestADIE(unittest.TestCase):
         for a in adie.PATTERN_REQUIRED_ACTIONS["dynamodb"]: self.assertIn(a,actions)
         self.assertNotIn("ecs:CreateCluster",actions)
     def test_derive_boundary_actions_covers_terraform_provider_internal_headbucket_call(self):
-        # rc14: the boundary must cover what the Terraform AWS provider itself calls
+        # rc14/rc17: the boundary must cover what the Terraform AWS provider itself calls
         # internally (HeadBucket, to confirm S3 bucket-creation propagation) - not just
         # the actions ADIE's own Python code invokes directly - for every S3-bucket-
         # creating pattern, or a scoped company-bootstrap role hits this deterministically
-        # on its very first deploy.
+        # on its very first deploy. Only s3:ListBucket - confirmed against AWS's own
+        # documentation that HeadBucket has no separate IAM action of its own; a
+        # non-existent action name would come back implicitly denied for every identity.
         for pattern in ("static","ec2","terraform-state-bootstrap"):
             actions=adie.derive_boundary_actions([pattern])
-            self.assertIn("s3:ListBucket",actions,pattern); self.assertIn("s3:HeadBucket",actions,pattern)
+            self.assertIn("s3:ListBucket",actions,pattern)
+            self.assertNotIn("s3:HeadBucket",actions,pattern)
     def test_derive_boundary_actions_grants_s3_listbucket_universally_not_just_s3_patterns(self):
         # rc15 fix (kalanestham, confirmed blocker): maybe_adopt_state_bucket's HeadBucket
         # call runs at the top of EVERY project-scoped command regardless of which patterns
@@ -3386,7 +3389,16 @@ class TestADIE(unittest.TestCase):
         # would never auto-adopt on any staging/production deploy for that role, silently.
         for pattern in ("ecs","dynamodb","lambda"):
             actions=adie.derive_boundary_actions([pattern])
-            self.assertIn("s3:ListBucket",actions,pattern); self.assertIn("s3:HeadBucket",actions,pattern)
+            self.assertIn("s3:ListBucket",actions,pattern)
+    def test_no_pattern_required_action_list_contains_nonexistent_s3_headbucket_action(self):
+        # rc17: locks in the correction permanently - "s3:HeadBucket" is not a real AWS
+        # IAM action (HeadBucket is authorized via s3:ListBucket only, confirmed against
+        # AWS's own documentation); a non-existent action name passed to
+        # iam:SimulatePrincipalPolicy comes back implicitly denied for every identity,
+        # which would make preflight_permissions spuriously fail for every identity,
+        # including a full administrator.
+        for pattern,actions in adie.PATTERN_REQUIRED_ACTIONS.items():
+            self.assertNotIn("s3:HeadBucket",actions,pattern)
     def test_derive_boundary_actions_covers_route53_getchange_waiter(self):
         # Terraform's AWS provider waits for DNS-change propagation after
         # ChangeResourceRecordSets by polling route53:GetChange on the returned change ID -
@@ -3893,6 +3905,36 @@ class TestADIE(unittest.TestCase):
     def test_maybe_adopt_state_bucket_noop_for_development(self,aws):
         updated=adie.maybe_adopt_state_bucket(self.p,CFG)
         self.assertEqual(updated,CFG); aws.assert_not_called()
+    @patch.object(adie,"aws")
+    def test_maybe_adopt_state_bucket_permanently_excludes_its_own_pattern(self,aws):
+        # rc17 fix (confirmed gap): terraform-state-bootstrap creates the very bucket this
+        # function would otherwise adopt. Without this guard, the first command run on
+        # this same project after its own provision() succeeded would silently adopt its
+        # own just-created bucket into its own project.json - contradicting the documented
+        # "always local state for itself" invariant (prepare_infra's own comment) the
+        # moment its .tf directory was ever regenerated. Must never call aws() at all once
+        # the pattern is known - the whole point is never even checking.
+        cfg={**CFG,"environment":"staging"}
+        self.p.save("plan.json",{"pattern":"terraform-state-bootstrap"})
+        updated=adie.maybe_adopt_state_bucket(self.p,cfg)
+        self.assertEqual(updated,cfg); aws.assert_not_called()
+        self.assertFalse(self.p.get("project.json").get("state_bucket"))  # never adopted into the on-disk config either
+    @patch.object(adie,"aws",return_value=MagicMock(returncode=0))
+    def test_maybe_adopt_state_bucket_still_adopts_for_every_other_pattern(self,_aws):
+        cfg={**CFG,"environment":"staging"}
+        self.p.save("plan.json",{"pattern":"static"})
+        updated=adie.maybe_adopt_state_bucket(self.p,cfg)
+        self.assertEqual(updated["state_bucket"],"adie-123456789012-tfstate-staging")
+    @patch.object(adie,"aws")
+    def test_maybe_adopt_state_bucket_excludes_own_pattern_even_without_plan_json_present(self,aws):
+        # Best-effort: before this project's first `plan` call, plan.json doesn't exist
+        # yet - that must never be treated as an error here, only as "pattern not yet
+        # known," falling through to normal behavior (harmless at that point since the
+        # bucket can't exist yet either).
+        cfg={**CFG,"environment":"staging"}
+        aws.return_value=MagicMock(returncode=254,stderr="An error occurred (404) when calling the HeadBucket operation: Not Found")
+        updated=adie.maybe_adopt_state_bucket(self.p,cfg)
+        self.assertEqual(updated,cfg)
     @patch.object(adie,"aws",return_value=MagicMock(returncode=0))
     def test_maybe_adopt_state_bucket_resyncs_existing_plan_fingerprint(self,_aws):
         cfg={**CFG,"environment":"staging"}
