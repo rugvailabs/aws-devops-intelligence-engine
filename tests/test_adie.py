@@ -3361,4 +3361,70 @@ class TestADIE(unittest.TestCase):
         self.assertFalse(any(a.startswith("ssm:") for a in adie.PATTERN_REQUIRED_ACTIONS["lambda"]))
         self.assertEqual({a for a in adie.PATTERN_REQUIRED_ACTIONS["ecs"] if a.startswith("ssm:")},
                           {"ssm:PutParameter","ssm:GetParameters","ssm:AddTagsToResource"})
+
+    # --- rc9: company-bootstrap boundary completeness audit fixes -------------------
+    def test_universal_s3_read_actions_cover_every_pattern_verify_state_bucket_needs(self):
+        # Root-cause fix: verify_state_bucket (called for every pattern whenever a
+        # remote state bucket is configured - i.e. every staging/production deploy) and
+        # verify_static_inventory call these four read-only S3 actions, but only their
+        # *write* counterparts had ever been listed - a non-admin employee using only
+        # the company-bootstrap-derived boundary would hit AccessDenied on their very
+        # first staging/production deploy, for every pattern, before Terraform even ran.
+        for action in ("s3:GetBucketPublicAccessBlock","s3:GetBucketVersioning","s3:GetEncryptionConfiguration","s3:GetBucketLocation"):
+            for pattern,actions in adie.PATTERN_REQUIRED_ACTIONS.items():
+                if actions: self.assertIn(action,actions,f"{pattern} missing {action}")
+    def test_eks_covers_describe_security_groups_needed_by_discover_network(self):
+        # discover_network calls ec2:DescribeSecurityGroups unconditionally; masked only
+        # by the default --patterns union including other patterns that already have it
+        # - an admin explicitly scoping company-bootstrap to --patterns eks alone would
+        # otherwise hand an eks-only employee a role that can't run discover-network.
+        self.assertIn("ec2:DescribeSecurityGroups",adie.PATTERN_REQUIRED_ACTIONS["eks"])
+
+    # --- rc9: state bucket auto-adoption, mirroring maybe_adopt_company_role --------
+    @patch.object(adie,"aws",return_value={})
+    def test_maybe_adopt_state_bucket_adopts_newly_available_bucket(self,_aws):
+        cfg={**CFG,"environment":"staging"}
+        updated=adie.maybe_adopt_state_bucket(self.p,cfg)
+        expected="adie-123456789012-tfstate-staging"
+        self.assertEqual(updated["state_bucket"],expected)
+        self.assertEqual(self.p.get("project.json")["state_bucket"],expected)
+    @patch.object(adie,"aws",side_effect=adie.Refusal("aws command failed (code 254)."))
+    def test_maybe_adopt_state_bucket_noop_when_not_found(self,_aws):
+        cfg={**CFG,"environment":"staging"}
+        updated=adie.maybe_adopt_state_bucket(self.p,cfg)
+        self.assertEqual(updated,cfg)
+        self.assertFalse(self.p.get("project.json").get("state_bucket"))
+    @patch.object(adie,"aws")
+    def test_maybe_adopt_state_bucket_noop_when_already_configured(self,aws):
+        cfg={**CFG,"environment":"staging","state_bucket":"adie-123456789012-tfstate-staging"}
+        updated=adie.maybe_adopt_state_bucket(self.p,cfg)
+        self.assertEqual(updated,cfg); aws.assert_not_called()
+    @patch.object(adie,"aws")
+    def test_maybe_adopt_state_bucket_noop_for_development(self,aws):
+        updated=adie.maybe_adopt_state_bucket(self.p,CFG)
+        self.assertEqual(updated,CFG); aws.assert_not_called()
+    @patch.object(adie,"aws",return_value={})
+    def test_maybe_adopt_state_bucket_resyncs_existing_plan_fingerprint(self,_aws):
+        cfg={**CFG,"environment":"staging"}
+        plan=adie.plan_object(cfg,adie.inspect(self.root),args())
+        self.p.save("plan.json",plan)
+        updated=adie.maybe_adopt_state_bucket(self.p,cfg)
+        self.assertEqual(self.p.get("plan.json")["config_fingerprint"],adie.fingerprint(updated))
+        adie.assert_plan(self.p,updated)
+    @patch.object(adie,"aws")
+    def test_main_dispatch_auto_adopts_state_bucket_for_staging(self,aws):
+        cfg={**CFG,"environment":"staging"}
+        self.p.save("project.json",cfg)
+        plan=adie.plan_object(cfg,adie.inspect(self.root),args())
+        self.p.save("plan.json",plan)
+        def fake_aws(c,*cmd,**kw):
+            if cmd[:2]==("iam","get-role"): raise adie.Refusal("aws command failed (code 254).")
+            if cmd[:2]==("s3api","head-bucket"): return {}
+            raise AssertionError("unexpected call: "+str(cmd))
+        aws.side_effect=fake_aws
+        captured=io.StringIO()
+        with redirect_stdout(captured):
+            rc=adie.main(["--project",str(self.root),"estimate"])
+        self.assertEqual(rc,0)
+        self.assertEqual(self.p.get("project.json")["state_bucket"],"adie-123456789012-tfstate-staging")
 if __name__=="__main__": unittest.main()

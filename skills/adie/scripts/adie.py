@@ -21,7 +21,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc8"
+VERSION = "2.0.0-rc9"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -413,7 +413,7 @@ PATTERN_REQUIRED_ACTIONS = {
     "bedrock-access": ["iam:CreatePolicy", "iam:TagPolicy", "iam:GetPolicy"],
     "eks": ["eks:CreateCluster", "eks:DescribeCluster", "eks:TagResource", "eks:CreateNodegroup", "eks:DescribeNodegroup",
             "eks:UpdateNodegroupConfig", "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole",
-            "iam:TagRole", "ec2:DescribeSubnets", "ec2:DescribeVpcs", "ec2:DescribeRouteTables"],
+            "iam:TagRole", "ec2:DescribeSubnets", "ec2:DescribeVpcs", "ec2:DescribeRouteTables", "ec2:DescribeSecurityGroups"],
     "terraform-state-bootstrap": ["s3:CreateBucket", "s3:PutBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
                                   "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutBucketPolicy", "s3:GetBucketPolicy",
                                   "s3:GetBucketTagging"],
@@ -423,9 +423,19 @@ PATTERN_REQUIRED_ACTIONS = {
 # so preflight could never catch this gap for any other pattern before a real discover()
 # call failed with AccessDenied. Every pattern with a non-empty action list needs it;
 # mongodb-atlas stays genuinely empty (Atlas's own API-key auth, not AWS IAM at all).
-for _actions in PATTERN_REQUIRED_ACTIONS.values():
-    if _actions and "tag:GetResources" not in _actions: _actions.append("tag:GetResources")
-del _actions
+#
+# Root-cause fix (company-bootstrap boundary completeness audit): verify_state_bucket -
+# called for every pattern whenever a remote state bucket is configured, i.e. every
+# staging/production deploy - and verify_static_inventory both call these four read-only
+# S3 bucket-inspection actions, but only their *write* counterparts had ever been listed.
+# A non-admin employee using only the company-bootstrap-derived boundary would hit
+# AccessDenied on their very first staging/production deploy, for every pattern, before
+# Terraform even ran. Same universal-injection treatment as tag:GetResources above.
+for _action in ("tag:GetResources", "s3:GetBucketPublicAccessBlock", "s3:GetBucketVersioning",
+                "s3:GetEncryptionConfiguration", "s3:GetBucketLocation"):
+    for _actions in PATTERN_REQUIRED_ACTIONS.values():
+        if _actions and _action not in _actions: _actions.append(_action)
+del _action, _actions
 
 def preflight_permissions(cfg, pattern):
     # Read-only (iam:SimulatePrincipalPolicy mutates nothing); the real authorization
@@ -554,15 +564,41 @@ def maybe_adopt_company_role(p, cfg):
         return cfg
     updated = validate_config({**cfg, "company_role_arn": discovered})
     p.save("project.json", updated)
-    # A saved plan's config_fingerprint binds it to the cfg that produced it (drift
-    # detection in assert_plan). Adopting a role doesn't change what's being deployed,
-    # only who's now authorized to execute it - without this, the very next command
-    # would hit "Project configuration changed: replan.", turning "auto-resume" back
-    # into a manual step and defeating the point of this fix.
-    try: plan = p.get("plan.json")
-    except Refusal: plan = None
-    if plan is not None: p.save("plan.json", {**plan, "config_fingerprint": fingerprint(updated)})
+    resync_plan_fingerprint(p, updated)
     p.log("COMPANY_ROLE_AUTO_ADOPTED", role_arn=discovered)
+    return updated
+
+def resync_plan_fingerprint(p, cfg):
+    # A saved plan's config_fingerprint binds it to the cfg that produced it (drift
+    # detection in assert_plan). Auto-adopting a role or a discovered state bucket
+    # doesn't change what's being deployed, only how it's authorized/stored - without
+    # this, the very next command would hit "Project configuration changed: replan.",
+    # turning auto-resume back into a manual step and defeating the point of these fixes.
+    try: plan = p.get("plan.json")
+    except Refusal: return
+    p.save("plan.json", {**plan, "config_fingerprint": fingerprint(cfg)})
+
+def maybe_adopt_state_bucket(p, cfg):
+    # Root-cause fix (company-bootstrap boundary completeness audit): onboarding_status
+    # could already DISCOVER a provisioned state bucket read-only, but nothing ever
+    # ADOPTED it into project.json - an employee still had to be manually handed the
+    # bucket name for every staging/production project, the exact kind of manual
+    # handoff this mechanism exists to eliminate. Deterministic naming (never hand-
+    # typed), one read-only s3api head-bucket call. Irrelevant for development (local
+    # state is fine there - see 01-safety.md), so skipped entirely when not needed.
+    # Never overrides an explicitly-configured bucket; best-effort, never raises - a
+    # failed discovery just means "unchanged," not an error.
+    if cfg.get("state_bucket") or cfg.get("environment") == "development":
+        return cfg
+    name = f"adie-{cfg['account_id']}-tfstate-{cfg['environment']}"
+    try:
+        aws(cfg, "s3api", "head-bucket", "--bucket", name, "--expected-bucket-owner", cfg["account_id"])
+    except Refusal:
+        return cfg
+    updated = validate_config({**cfg, "state_bucket": name})
+    p.save("project.json", updated)
+    resync_plan_fingerprint(p, updated)
+    p.log("STATE_BUCKET_AUTO_ADOPTED", state_bucket=name)
     return updated
 
 COMPANY_BOOTSTRAP_OPERATOR_ACTIONS = ["iam:CreatePolicy", "iam:CreateRole", "iam:PutRolePolicy",
@@ -629,7 +665,9 @@ def onboarding_status(cfg):
             "terraform_state_bucket_name": state_bucket if state_bucket_found else None,
             "onboarded": bool(role_arn),
             "note": "Read-only. 'onboarded' reflects whether a company deployment role was found - "
-                    "the permission-blocking prerequisite. The state bucket is separately needed only for staging/production."}
+                    "the permission-blocking prerequisite. The state bucket is separately needed only for "
+                    "staging/production, and - like the company role - is auto-adopted into the project "
+                    "automatically once discoverable; this just reports status."}
 
 def deploy_authorization_parameter_name(cfg):
     return f"/adie/{cfg['account_id']}/{cfg['name']}/{cfg['environment']}/deploy-authorization"
@@ -2812,17 +2850,18 @@ def main(argv=None):
             with p.lock(): result=update_config(p,a)
         elif a.cmd=="report": result=report(p)
         else:
-            # Root-cause fix: auto-adopt a newly-available company role BEFORE every
-            # project-scoped command, not only at init - so simply re-running the exact
-            # command that failed on a permission error "automatically resumes" once an
-            # administrator (or a self-sufficient identity via auto-bootstrap-company)
-            # has provisioned the role. Zero employee action beyond retrying. Skipped for
-            # commands with no dispatch below (they fall straight to GUIDED_ONLY and must
-            # stay zero-AWS-call, same as before this fix - see test_guided_no_cloud_mutation).
+            # Root-cause fix: auto-adopt a newly-available company role and/or state
+            # bucket BEFORE every project-scoped command, not only at init - so simply
+            # re-running the exact command that failed on a permission error
+            # "automatically resumes" once an administrator (or a self-sufficient
+            # identity via auto-bootstrap-company) has provisioned either. Zero employee
+            # action beyond retrying. Skipped for commands with no dispatch below (they
+            # fall straight to GUIDED_ONLY and must stay zero-AWS-call, same as before
+            # this fix - see test_guided_no_cloud_mutation).
             if a.cmd in GUIDED_ONLY_FALLTHROUGH_CMDS:
                 c=p.config()
             else:
-                with p.lock(): c=maybe_adopt_company_role(p,p.config())
+                with p.lock(): c=maybe_adopt_state_bucket(p,maybe_adopt_company_role(p,p.config()))
                 c=resolve_company_session(p,c)
             if a.cmd=="discover":
                 with p.lock(): result=discover(p,c)
