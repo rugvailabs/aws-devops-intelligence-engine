@@ -2982,6 +2982,82 @@ class TestADIE(unittest.TestCase):
             c=adie.init(p2,a)
         self.assertNotIn("warnings",c)
 
+    # --- Centralized config: auto-discover account/region/repository/profile ------
+    @patch.object(adie,"aws",return_value=MagicMock(returncode=0,stdout=json.dumps({"Account":"123456789012"})))
+    def test_discover_account_id_from_sts(self,_aws):
+        self.assertEqual(adie.discover_account_id("sandbox","ap-south-1"),"123456789012")
+    @patch.object(adie,"aws",return_value=MagicMock(returncode=254,stdout="",stderr="not authenticated"))
+    def test_discover_account_id_none_on_failure(self,_aws):
+        self.assertIsNone(adie.discover_account_id("sandbox","ap-south-1"))
+    @patch.object(adie,"run",return_value="https://github.com/example/demo.git\n")
+    def test_discover_repository_from_github_remote(self,_run):
+        self.assertEqual(adie.discover_repository(self.root),"example/demo")
+    @patch.object(adie,"run",side_effect=adie.Refusal("aws command failed (code 254)."))
+    def test_discover_repository_none_when_no_remote(self,_run):
+        self.assertIsNone(adie.discover_repository(self.root))
+    @patch.object(adie,"run",return_value="git@example.com:owner/repo.git\n")
+    def test_discover_repository_none_for_non_github_remote(self,_run):
+        self.assertIsNone(adie.discover_repository(self.root))
+    def test_init_auto_discovers_account_region_repository_when_omitted(self):
+        # The core "zero AWS/DevOps knowledge employee" acceptance criterion: account,
+        # region and repository should never have to be typed when they're already
+        # derivable from the authenticated profile and the project's own git remote.
+        root2=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,root2,ignore_errors=True)
+        p2=adie.Project(root2)
+        a=argparse.Namespace(name="demo",account=None,profile=None,region=None,repository=None,
+                              environment="development",mode="new",budget=30,state_bucket="",
+                              company_role_arn="arn:aws:iam::123456789012:role/adie-deploy-development")
+        def fake_run(cmd,cwd=None,config=None,**kw):
+            if cmd[:3]==["aws","configure","get"] and "region" in cmd: return "ap-south-1\n"
+            if cmd[:2]==["git","config"]: return "https://github.com/example/demo.git\n"
+            raise AssertionError("unexpected run(): "+str(cmd))
+        with patch.object(adie,"run",side_effect=fake_run), \
+             patch.object(adie,"aws",return_value=MagicMock(returncode=0,stdout=json.dumps({"Account":"123456789012"}))):
+            c=adie.init(p2,a)
+        self.assertEqual(c["account_id"],"123456789012"); self.assertEqual(c["region"],"ap-south-1")
+        self.assertEqual(c["repository"],"example/demo"); self.assertEqual(c["profile"],"default")
+        self.assertEqual(sorted(c["auto_discovered_fields"]),["account","region","repository"])
+        self.assertEqual(p2.get("project.json")["account_id"],"123456789012")
+    def test_init_never_overrides_explicit_values_with_discovery(self):
+        root2=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,root2,ignore_errors=True)
+        p2=adie.Project(root2)
+        a=argparse.Namespace(name="demo",account="999999999999",profile="sandbox",region="us-east-1",repository="example/other",
+                              environment="development",mode="new",budget=30,state_bucket="",
+                              company_role_arn="arn:aws:iam::999999999999:role/adie-deploy-development")
+        with patch.object(adie,"run",return_value="us-east-1\n"), patch.object(adie,"aws") as aws:
+            c=adie.init(p2,a)
+        aws.assert_not_called()  # discover_account_id never invoked when --account is supplied
+        self.assertEqual(c["account_id"],"999999999999"); self.assertEqual(c["repository"],"example/other")
+        self.assertNotIn("auto_discovered_fields",c)
+    def test_init_refuses_clearly_when_region_cannot_be_discovered(self):
+        root2=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,root2,ignore_errors=True)
+        p2=adie.Project(root2)
+        a=argparse.Namespace(name="demo",account=None,profile=None,region=None,repository=None,
+                              environment="development",mode="new",budget=30,state_bucket="",company_role_arn="")
+        with patch.object(adie,"run",side_effect=adie.Refusal("aws command failed (code 254).")):
+            with self.assertRaisesRegex(adie.Refusal,"--region explicitly"):
+                adie.init(p2,a)
+        self.assertFalse(p2.p("project.json").exists())
+    def test_init_refuses_clearly_when_account_cannot_be_discovered(self):
+        root2=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,root2,ignore_errors=True)
+        p2=adie.Project(root2)
+        a=argparse.Namespace(name="demo",account=None,profile=None,region=None,repository="example/demo",
+                              environment="development",mode="new",budget=30,state_bucket="",company_role_arn="")
+        with patch.object(adie,"run",return_value="ap-south-1\n"), \
+             patch.object(adie,"aws",return_value=MagicMock(returncode=254,stdout="",stderr="not authenticated")):
+            with self.assertRaisesRegex(adie.Refusal,"--account explicitly"):
+                adie.init(p2,a)
+        self.assertFalse(p2.p("project.json").exists())
+    def test_init_refuses_clearly_when_repository_cannot_be_discovered(self):
+        root2=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,root2,ignore_errors=True)
+        p2=adie.Project(root2)
+        a=argparse.Namespace(name="demo",account="123456789012",profile="sandbox",region="ap-south-1",repository=None,
+                              environment="development",mode="new",budget=30,state_bucket="",company_role_arn="")
+        with patch.object(adie,"run",side_effect=adie.Refusal("aws command failed (code 254).")):
+            with self.assertRaisesRegex(adie.Refusal,"--repository explicitly"):
+                adie.init(p2,a)
+        self.assertFalse(p2.p("project.json").exists())
+
     # --- GIndustries gap #15: project.json update mechanism ------------------------
     def test_update_config_cli_registered(self):
         ns=adie.parser().parse_args(["update","--monthly-limit","50"])
@@ -3841,4 +3917,136 @@ class TestADIE(unittest.TestCase):
             rc=adie.main(["--project",str(self.root),"estimate"])
         self.assertEqual(rc,0)
         self.assertEqual(self.p.get("project.json")["state_bucket"],"adie-123456789012-tfstate-staging")
+
+    # --- Centralized config/auth: local encrypted secret storage, OS-backed --------
+    def test_secret_service_name_includes_project_scope(self):
+        name=adie._secret_service_name(CFG,"mongodb_atlas_public_key")
+        self.assertEqual(name,"adie-123456789012-demo-development-mongodb_atlas_public_key")
+    def test_secret_service_name_rejects_invalid_name(self):
+        with self.assertRaisesRegex(adie.Refusal,"Invalid secret name"):
+            adie._secret_service_name(CFG,"not a valid name!")
+    def test_keychain_backend_windows(self):
+        with patch.object(adie.sys,"platform","win32"):
+            self.assertEqual(adie._keychain_backend(),"windows-dpapi")
+    def test_keychain_backend_macos_when_security_available(self):
+        with patch.object(adie.sys,"platform","darwin"), patch.object(adie,"locate_tool",return_value=("/usr/bin/security",True)):
+            self.assertEqual(adie._keychain_backend(),"macos-keychain")
+    def test_keychain_backend_linux_when_secret_tool_available(self):
+        with patch.object(adie.sys,"platform","linux"), patch.object(adie,"locate_tool",return_value=("/usr/bin/secret-tool",True)):
+            self.assertEqual(adie._keychain_backend(),"linux-secret-tool")
+    def test_keychain_backend_none_when_linux_tool_missing(self):
+        with patch.object(adie.sys,"platform","linux"), patch.object(adie,"locate_tool",return_value=(None,False)):
+            self.assertIsNone(adie._keychain_backend())
+    def test_store_secret_rejects_oversized_value(self):
+        with self.assertRaisesRegex(adie.Refusal,"4096 characters"):
+            adie.store_secret(self.p,CFG,"x","a"*5000)
+    def test_store_secret_refuses_when_no_backend_available(self):
+        with patch.object(adie,"_keychain_backend",return_value=None):
+            with self.assertRaisesRegex(adie.Refusal,"No OS secure credential store"):
+                adie.store_secret(self.p,CFG,"x","value")
+    @patch.object(adie,"run")
+    def test_store_secret_macos_keychain(self,run):
+        with patch.object(adie,"_keychain_backend",return_value="macos-keychain"):
+            adie.store_secret(self.p,CFG,"mongodb_atlas_public_key","pub-123")
+        self.assertEqual(run.call_args.args[0][:2],["security","add-generic-password"])
+        self.assertIn("pub-123",run.call_args.args[0])
+    @patch.object(adie,"run",return_value=MagicMock(returncode=0,stdout="pub-123\n"))
+    def test_retrieve_secret_macos_keychain_found(self,run):
+        with patch.object(adie,"_keychain_backend",return_value="macos-keychain"):
+            self.assertEqual(adie.retrieve_secret(self.p,CFG,"mongodb_atlas_public_key"),"pub-123")
+    @patch.object(adie,"run",return_value=MagicMock(returncode=44,stdout=""))
+    def test_retrieve_secret_macos_keychain_not_found_returns_none(self,run):
+        with patch.object(adie,"_keychain_backend",return_value="macos-keychain"):
+            self.assertIsNone(adie.retrieve_secret(self.p,CFG,"mongodb_atlas_public_key"))
+    def test_retrieve_secret_returns_none_when_no_backend_available(self):
+        with patch.object(adie,"_keychain_backend",return_value=None):
+            self.assertIsNone(adie.retrieve_secret(self.p,CFG,"x"))
+    @patch.object(adie.subprocess,"run",return_value=MagicMock(returncode=0,stdout="priv-abc\n"))
+    def test_retrieve_secret_linux_secret_tool(self,sp_run):
+        with patch.object(adie,"_keychain_backend",return_value="linux-secret-tool"), \
+             patch.object(adie,"locate_tool",return_value=("/usr/bin/secret-tool",True)):
+            self.assertEqual(adie.retrieve_secret(self.p,CFG,"mongodb_atlas_private_key"),"priv-abc")
+    def test_store_secret_retrieve_secret_delete_secret_round_trip_live(self):
+        # Runs for real against whichever OS credential store is actually available on
+        # the platform running this suite (same convention as test_pid_alive_true_for_
+        # current_process) - no mocking. Verified live against real Windows DPAPI in
+        # this environment during development; this test is what keeps that honest on
+        # whatever platform CI actually runs on, rather than trusting a one-time check.
+        if adie._keychain_backend() is None: self.skipTest("no OS credential store available on this platform")
+        adie.store_secret(self.p,CFG,"mongodb_atlas_public_key","round-trip-test-value")
+        self.addCleanup(adie.delete_secret,self.p,CFG,"mongodb_atlas_public_key")
+        self.assertEqual(adie.retrieve_secret(self.p,CFG,"mongodb_atlas_public_key"),"round-trip-test-value")
+        adie.delete_secret(self.p,CFG,"mongodb_atlas_public_key")
+        self.assertIsNone(adie.retrieve_secret(self.p,CFG,"mongodb_atlas_public_key"))
+
+    # --- Centralized config/auth: mongodb-atlas credential wiring ------------------
+    def test_maybe_inject_mongodb_atlas_credentials_noop_without_plan(self):
+        self.assertEqual(adie.maybe_inject_mongodb_atlas_credentials(self.p,CFG),CFG)
+    def test_maybe_inject_mongodb_atlas_credentials_noop_for_other_patterns(self):
+        self.p.save("plan.json",{"pattern":"static"})
+        self.assertEqual(adie.maybe_inject_mongodb_atlas_credentials(self.p,CFG),CFG)
+    @patch.object(adie,"retrieve_secret")
+    def test_maybe_inject_mongodb_atlas_credentials_injects_when_stored(self,retrieve):
+        retrieve.side_effect=["pub-1","priv-1"]
+        self.p.save("plan.json",{"pattern":"mongodb-atlas"})
+        c=adie.maybe_inject_mongodb_atlas_credentials(self.p,CFG)
+        self.assertEqual(c["_mongodb_atlas_public_key"],"pub-1"); self.assertEqual(c["_mongodb_atlas_private_key"],"priv-1")
+        self.assertNotIn("_mongodb_atlas_public_key",CFG)  # original cfg untouched
+    @patch.object(adie,"retrieve_secret",return_value=None)
+    def test_maybe_inject_mongodb_atlas_credentials_noop_when_nothing_stored(self,retrieve):
+        self.p.save("plan.json",{"pattern":"mongodb-atlas"})
+        self.assertEqual(adie.maybe_inject_mongodb_atlas_credentials(self.p,CFG),CFG)
+    def test_clean_env_injects_mongodb_atlas_vars_when_present(self):
+        env=adie.clean_env({**CFG,"_mongodb_atlas_public_key":"pub-1","_mongodb_atlas_private_key":"priv-1"})
+        self.assertEqual(env["MONGODB_ATLAS_PUBLIC_KEY"],"pub-1"); self.assertEqual(env["MONGODB_ATLAS_PRIVATE_KEY"],"priv-1")
+    def test_clean_env_omits_mongodb_atlas_vars_when_absent(self):
+        env=adie.clean_env(CFG)
+        self.assertNotIn("MONGODB_ATLAS_PUBLIC_KEY",env)
+
+    # --- Centralized config/auth: set/remove-mongodb-atlas-credentials CLI ---------
+    @patch.object(adie,"store_secret")
+    def test_set_mongodb_atlas_credentials_stores_both_keys_from_file(self,store):
+        creds=self.root/"atlas-creds.json"
+        creds.write_text(json.dumps({"public_key":"pub-1","private_key":"priv-1"}),encoding="utf-8")
+        with patch.object(adie,"_keychain_backend",return_value="macos-keychain"):
+            result=adie.set_mongodb_atlas_credentials(self.p,CFG,str(creds))
+        self.assertEqual(result["status"],"stored")
+        self.assertEqual(store.call_args_list[0].args[2:], ("mongodb_atlas_public_key","pub-1"))
+        self.assertEqual(store.call_args_list[1].args[2:], ("mongodb_atlas_private_key","priv-1"))
+    def test_set_mongodb_atlas_credentials_refuses_missing_file(self):
+        with self.assertRaisesRegex(adie.Refusal,"existing, non-symlink file"):
+            adie.set_mongodb_atlas_credentials(self.p,CFG,str(self.root/"nope.json"))
+    def test_set_mongodb_atlas_credentials_refuses_invalid_json(self):
+        creds=self.root/"bad.json"; creds.write_text("not json",encoding="utf-8")
+        with self.assertRaisesRegex(adie.Refusal,"valid JSON"):
+            adie.set_mongodb_atlas_credentials(self.p,CFG,str(creds))
+    def test_set_mongodb_atlas_credentials_refuses_wrong_shape(self):
+        creds=self.root/"wrong.json"; creds.write_text(json.dumps({"public_key":"pub-1"}),encoding="utf-8")
+        with self.assertRaisesRegex(adie.Refusal,"exactly 'public_key' and 'private_key'"):
+            adie.set_mongodb_atlas_credentials(self.p,CFG,str(creds))
+    def test_set_mongodb_atlas_credentials_value_never_echoed_in_result(self):
+        # Security check (not just correctness): the raw secret value must never appear
+        # anywhere in the result returned to the caller, mirroring the existing
+        # ECS-secrets never-echoed discipline (test_ecs_secret_value_never_echoed_*).
+        creds=self.root/"atlas-creds.json"
+        creds.write_text(json.dumps({"public_key":"pub-abc","private_key":"supersecretatlasvalue"}),encoding="utf-8")
+        with patch.object(adie,"_keychain_backend",return_value="macos-keychain"), patch.object(adie,"run"):
+            result=adie.set_mongodb_atlas_credentials(self.p,CFG,str(creds))
+        self.assertNotIn("supersecretatlasvalue",str(result))
+    def test_set_mongodb_atlas_credentials_value_never_echoed_on_refusal(self):
+        creds=self.root/"wrong2.json"
+        creds.write_text(json.dumps({"public_key":"supersecretatlasvalue"}),encoding="utf-8")
+        try: adie.set_mongodb_atlas_credentials(self.p,CFG,str(creds))
+        except adie.Refusal as e: self.assertNotIn("supersecretatlasvalue",str(e))
+        else: self.fail("expected Refusal")
+    @patch.object(adie,"delete_secret")
+    def test_remove_mongodb_atlas_credentials_deletes_both_keys(self,delete):
+        result=adie.remove_mongodb_atlas_credentials(self.p,CFG)
+        self.assertEqual(result["status"],"removed"); self.assertEqual(delete.call_count,2)
+    def test_set_mongodb_atlas_credentials_cli_registered(self):
+        ns=adie.parser().parse_args(["set-mongodb-atlas-credentials","--credentials-file","x.json"])
+        self.assertEqual(ns.cmd,"set-mongodb-atlas-credentials"); self.assertEqual(ns.credentials_file,"x.json")
+    def test_remove_mongodb_atlas_credentials_cli_registered(self):
+        ns=adie.parser().parse_args(["remove-mongodb-atlas-credentials"])
+        self.assertEqual(ns.cmd,"remove-mongodb-atlas-credentials")
 if __name__=="__main__": unittest.main()

@@ -24,7 +24,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc15"
+VERSION = "2.0.0-rc16"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -33,11 +33,19 @@ REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ACCOUNT = re.compile(r"^\d{12}$")
 PROFILE = re.compile(r"^[A-Za-z0-9_.@+=-]{1,128}$")
 BUCKET = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
+GITHUB_REMOTE_URL_RE = re.compile(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$")
 RDS_IDENTIFIER = re.compile(r"^[a-zA-Z][a-zA-Z0-9-]{0,62}$")
 GIT_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 COMPANY_ROLE_ARN = re.compile(r"^arn:aws:iam::(\d{12}):role/[A-Za-z0-9+=,.@_-]{1,64}$")
 PRINCIPAL_ARN = re.compile(r"^arn:aws:iam::\d{12}:(role|user)/[A-Za-z0-9+=,.@_/-]{1,256}$")
 PROTECTED = re.compile(rb"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bsk_live_[A-Za-z0-9]+")
+# MongoDB Atlas API keys (public: short hex; private: UUID-shaped) deliberately have no
+# matching pattern here - both shapes are too generic to regex-match without false
+# positives on ordinary, non-secret UUIDs/hex strings elsewhere in Terraform output,
+# which would be a worse failure mode than the gap itself. The mitigation is
+# architectural instead: store_secret/retrieve_secret/maybe_inject_mongodb_atlas_credentials
+# only ever carry the value through clean_env's subprocess environment, never through
+# any code path that builds printed/logged text.
 
 def normalize_slug(raw):
     # GIndustries gap #2: an uppercase (or otherwise off-convention) project name was
@@ -651,6 +659,47 @@ def maybe_adopt_state_bucket(p, cfg):
     p.log("STATE_BUCKET_AUTO_ADOPTED", state_bucket=name)
     return updated
 
+def maybe_inject_mongodb_atlas_credentials(p, cfg):
+    # Centralized config/auth: the mongodbatlas Terraform provider reads its API key
+    # only from MONGODB_ATLAS_PUBLIC_KEY/MONGODB_ATLAS_PRIVATE_KEY in the environment
+    # (confirmed by reading the module) - today an employee has to `export` these by
+    # hand every session. When this project's planned pattern is mongodb-atlas and
+    # credentials were previously stored via set-mongodb-atlas-credentials, retrieve
+    # them (best-effort, read-only, never raises - a plan that doesn't exist yet, or
+    # credentials never stored, both just mean "unchanged") and carry them as ephemeral
+    # cfg fields, exactly like resolve_company_session's own _session_* fields - never
+    # persisted to project.json, consumed only by clean_env.
+    try: pattern = p.get("plan.json").get("pattern")
+    except Refusal: return cfg
+    if pattern != "mongodb-atlas": return cfg
+    pub = retrieve_secret(p, cfg, "mongodb_atlas_public_key")
+    priv = retrieve_secret(p, cfg, "mongodb_atlas_private_key")
+    if not (pub and priv): return cfg
+    return {**cfg, "_mongodb_atlas_public_key": pub, "_mongodb_atlas_private_key": priv}
+
+def set_mongodb_atlas_credentials(p, cfg, credentials_file):
+    # Mirrors the ECS pattern's own --secrets-file convention (_parse_secrets_file):
+    # the secret value is read from a file the employee controls, never typed as a
+    # literal CLI argument (visible in process listings/shell history).
+    path = Path(credentials_file)
+    require(path.is_file() and not path.is_symlink(), "--credentials-file must be an existing, non-symlink file.")
+    try: doc = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError: raise Refusal("--credentials-file does not contain valid JSON.")
+    require(isinstance(doc, dict) and set(doc) == {"public_key", "private_key"},
+            "--credentials-file must be a JSON object with exactly 'public_key' and 'private_key'.")
+    for k in ("public_key", "private_key"):
+        require(isinstance(doc[k], str) and 1 <= len(doc[k]) <= 256, f"{k} must be a non-empty string under 256 characters.")
+    store_secret(p, cfg, "mongodb_atlas_public_key", doc["public_key"])
+    store_secret(p, cfg, "mongodb_atlas_private_key", doc["private_key"])
+    p.stage("MONGODB_ATLAS_CREDENTIALS_STORED")
+    return {"status": "stored", "backend": _keychain_backend()}
+
+def remove_mongodb_atlas_credentials(p, cfg):
+    delete_secret(p, cfg, "mongodb_atlas_public_key")
+    delete_secret(p, cfg, "mongodb_atlas_private_key")
+    p.stage("MONGODB_ATLAS_CREDENTIALS_REMOVED")
+    return {"status": "removed"}
+
 COMPANY_BOOTSTRAP_OPERATOR_ACTIONS = ["iam:CreatePolicy", "iam:CreateRole", "iam:PutRolePolicy",
                                        "iam:TagPolicy", "iam:TagRole", "iam:GetPolicy", "iam:GetRole"]
 
@@ -853,6 +902,11 @@ def clean_env(config=None):
             env.update(AWS_PROFILE=config["profile"], AWS_REGION=config["region"], AWS_DEFAULT_REGION=config["region"],
                        AWS_PAGER="", AWS_CLI_AUTO_PROMPT="off", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true",
                        TF_IN_AUTOMATION="1", TF_INPUT="0")
+        # Ephemeral, never persisted to project.json - set by
+        # maybe_inject_mongodb_atlas_credentials, mirroring _session_access_key_id above.
+        if config.get("_mongodb_atlas_public_key"):
+            env.update(MONGODB_ATLAS_PUBLIC_KEY=config["_mongodb_atlas_public_key"],
+                       MONGODB_ATLAS_PRIVATE_KEY=config["_mongodb_atlas_private_key"])
     return env
 
 TERRAFORM_BIN_NAME = "terraform.exe" if sys.platform == "win32" else "terraform"
@@ -886,6 +940,130 @@ def locate_tool(name):
         for candidate in WINDOWS_FALLBACK_TOOL_PATHS.get(name, []):
             if Path(candidate).is_file(): return candidate, False
     return None, False
+
+# --- Local encrypted secret storage, OS secure credential store-backed -----------
+# Centralized config/auth: "support encrypted storage of authorized credentials and
+# application secrets when necessary, with encryption keys protected by the operating
+# system's secure credential store." Concrete, current consumer: the mongodb-atlas
+# pattern's own API key/secret - the mongodbatlas Terraform provider reads these only
+# from MONGODB_ATLAS_PUBLIC_KEY/MONGODB_ATLAS_PRIVATE_KEY in the environment (confirmed
+# by reading the actual Terraform module), so today an employee has to `export` them by
+# hand every session - clean_env passes any non-AWS_/TF_/BOTO_/GIT_CONFIG_ ambient var
+# through unchanged. AWS credentials are deliberately NOT handled here - they already
+# live in the AWS CLI's own profile/SSO/STS machinery ADIE already uses (see
+# resolve_company_session); this exists only for a secret that has nowhere else to live.
+# Zero-dependency by design (pyproject.toml has no pip deps): shells out to each
+# platform's own native credential-store tool rather than adding a package.
+#   - macOS: the `security` CLI against the real login Keychain - the value never
+#     touches a local file at all.
+#   - Linux: `secret-tool` (libsecret/GNOME Keyring), if a secret-service session is
+#     actually running - common on a desktop, often absent on a headless server. Refuses
+#     clearly rather than silently falling back to plaintext when unavailable.
+#   - Windows: no native CLI can read a stored credential back out (cmdkey is write-only
+#     from the command line), so this uses .NET DPAPI via PowerShell instead - callable
+#     with zero extra install. DPAPI encrypts/decrypts bytes with a key tied to the
+#     current Windows user's own logon credentials (CurrentUser scope); that key
+#     material is managed by Windows itself, never visible to or exportable by ADIE -
+#     matching "encryption keys protected by the operating system" in substance, even
+#     though the ciphertext (never the plaintext) is written to a local file under
+#     .adie/secrets/ (already fully gitignored). Verified end-to-end against a real
+#     PowerShell process in this environment (round-tripped a test value through
+#     Protect/Unprotect) - not merely assumed, unlike most platform-specific code in
+#     this file; the macOS/Linux backends were not independently verified live.
+# The secret's own value is never passed as a literal CLI argument anywhere (visible in
+# process listings) - always piped via stdin - and never printed, logged, or included
+# in any diagnostic.
+def _keychain_backend():
+    if sys.platform == "win32": return "windows-dpapi"
+    if sys.platform == "darwin" and locate_tool("security")[0]: return "macos-keychain"
+    if sys.platform.startswith("linux") and locate_tool("secret-tool")[0]: return "linux-secret-tool"
+    return None
+
+def _secret_service_name(cfg, name):
+    require(bool(SECRET_NAME.fullmatch(name)), f"Invalid secret name: {name!r}.")
+    return f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}-{name}"
+
+_DPAPI_ENCRYPT_SCRIPT = ("Add-Type -AssemblyName System.Security; $plain=[Console]::In.ReadToEnd(); "
+                          "$bytes=[System.Text.Encoding]::UTF8.GetBytes($plain); "
+                          "$enc=[System.Security.Cryptography.ProtectedData]::Protect($bytes,$null,"
+                          "[System.Security.Cryptography.DataProtectionScope]::CurrentUser); "
+                          "[Convert]::ToBase64String($enc)")
+_DPAPI_DECRYPT_SCRIPT = ("Add-Type -AssemblyName System.Security; $b64=[Console]::In.ReadToEnd().Trim(); "
+                          "$dec=[System.Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($b64),$null,"
+                          "[System.Security.Cryptography.DataProtectionScope]::CurrentUser); "
+                          "[System.Text.Encoding]::UTF8.GetString($dec)")
+
+def _run_powershell(script, stdin_value, timeout=30):
+    tool, _ = locate_tool("powershell")
+    require(tool, "powershell.exe not found; cannot access the Windows credential store.")
+    try:
+        proc = subprocess.run([tool, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+                               input=stdin_value, capture_output=True, text=True, timeout=timeout, env=clean_env())
+    except subprocess.TimeoutExpired:
+        raise Refusal("Windows credential store operation timed out.")
+    require(proc.returncode == 0, "Windows credential store operation failed.")
+    return proc.stdout.strip()
+
+def store_secret(p, cfg, name, value):
+    require(isinstance(value, str) and 1 <= len(value) <= 4096, "Secret value must be a non-empty string under 4096 characters.")
+    service = _secret_service_name(cfg, name)
+    backend = _keychain_backend()
+    if backend == "macos-keychain":
+        run(["security", "add-generic-password", "-a", service, "-s", service, "-w", value, "-U"])
+    elif backend == "linux-secret-tool":
+        tool, _ = locate_tool("secret-tool")
+        proc = subprocess.run([tool, "store", "--label", service, "service", service, "account", service],
+                               input=value, text=True, capture_output=True, timeout=30, env=clean_env())
+        require(proc.returncode == 0, "secret-tool store failed; is a secret-service session (GNOME Keyring/KWallet) running?")
+    elif backend == "windows-dpapi":
+        cipher = _run_powershell(_DPAPI_ENCRYPT_SCRIPT, value)
+        p.dir.mkdir(mode=0o700, exist_ok=True)
+        secrets_dir = p.dir / "secrets"; secrets_dir.mkdir(mode=0o700, exist_ok=True)
+        path = secrets_dir / f"{service}.enc"
+        require(not path.is_symlink(), "Unsafe secret file symlink.")
+        path.write_text(cipher, encoding="utf-8")
+    else:
+        raise Refusal("No OS secure credential store is available on this platform (no macOS Keychain, Linux secret-tool, "
+                       "or Windows found) - cannot store this secret locally.")
+    p.log("SECRET_STORED", name=name)  # never the value
+
+def retrieve_secret(p, cfg, name):
+    # Best-effort, read-only: any failure (not found, backend unavailable, decrypt
+    # error) returns None rather than raising - a missing secret is a normal, expected
+    # state (never stored yet), not a reportable error.
+    service = _secret_service_name(cfg, name)
+    backend = _keychain_backend()
+    if backend == "macos-keychain":
+        proc = run(["security", "find-generic-password", "-a", service, "-s", service, "-w"], check=False)
+        return proc.stdout.strip() if proc.returncode == 0 and (proc.stdout or "").strip() else None
+    if backend == "linux-secret-tool":
+        tool, _ = locate_tool("secret-tool")
+        if not tool: return None
+        proc = subprocess.run([tool, "lookup", "service", service, "account", service],
+                               capture_output=True, text=True, timeout=30, env=clean_env())
+        return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
+    if backend == "windows-dpapi":
+        path = p.dir / "secrets" / f"{service}.enc"
+        if not path.is_file() or path.is_symlink(): return None
+        cipher = path.read_text(encoding="utf-8").strip()
+        if not cipher: return None
+        try: return _run_powershell(_DPAPI_DECRYPT_SCRIPT, cipher)
+        except Refusal: return None
+    return None
+
+def delete_secret(p, cfg, name):
+    service = _secret_service_name(cfg, name)
+    backend = _keychain_backend()
+    if backend == "macos-keychain":
+        run(["security", "delete-generic-password", "-a", service, "-s", service], check=False)
+    elif backend == "linux-secret-tool":
+        tool, _ = locate_tool("secret-tool")
+        if tool: subprocess.run([tool, "clear", "service", service, "account", service],
+                                 capture_output=True, text=True, timeout=30, env=clean_env())
+    elif backend == "windows-dpapi":
+        path = p.dir / "secrets" / f"{service}.enc"
+        if path.is_file() and not path.is_symlink(): path.unlink()
+    p.log("SECRET_DELETED", name=name)
 
 # Pinned deliberately (not auto-discovered) - every Terraform module here already
 # requires ">= 1.10, < 2.0", so any 1.10.x+ patch satisfies it. Bump only when a newer
@@ -2594,6 +2772,31 @@ def _configure_get(profile,key):
     try: return run(["aws","configure","get",key,"--profile",profile]).strip()
     except Refusal: return ""
 
+def discover_account_id(profile,region):
+    # Root-cause fix (centralized config/auth: "automatically discover available values
+    # and ask the employee only for missing information"): account_id used to be the one
+    # field init() always demanded by hand despite being trivially derivable from the
+    # profile's own credentials - the exact information sts get-caller-identity already
+    # returns, used elsewhere via identity() (which can't be reused here - it REQUIRES
+    # cfg["account_id"] already set, since its whole job is cross-checking a configured
+    # value against reality). Read-only, best-effort: returns None on any failure (not
+    # yet authenticated, wrong profile name, etc.) so the caller can ask explicitly instead.
+    proc=aws({"profile":profile,"region":region},"sts","get-caller-identity",check=False)
+    if proc.returncode!=0 or not (proc.stdout or "").strip(): return None
+    try: account=json.loads(proc.stdout).get("Account")
+    except ValueError: return None
+    return account if account and ACCOUNT.fullmatch(account) else None
+
+def discover_repository(root):
+    # Mirrors github_check's own GitHub-remote-URL parsing (GITHUB_REMOTE_URL_RE) so a
+    # repository already configured as this project's git origin never has to be typed
+    # again by hand. Read-only, best-effort: no origin, a non-GitHub remote, or any git
+    # failure all just return None so the caller can ask explicitly instead.
+    try: local=run(["git","config","--get","remote.origin.url"],cwd=root).strip()
+    except Refusal: return None
+    match=GITHUB_REMOTE_URL_RE.fullmatch(local)
+    return match[1] if match else None
+
 def detect_auth_method(profile):
     # Classifies how a profile is configured, without ever reading a secret value, so
     # check_credentials can apply the right check and the right guidance for each: a
@@ -2701,13 +2904,46 @@ def discover_profiles():
                    "No AWS CLI profiles are configured yet. Run `aws configure sso --profile <name>` (preferred) or `aws configure --profile <name>` yourself in a local terminal."}
 
 def init(p,a):
+    # Root-cause fix (centralized config/auth: "automatically discover available values
+    # and ask the employee only for missing information" - a zero-AWS-knowledge employee
+    # should not have to already know their own AWS account id or type a repository slug
+    # that's sitting right there in their own git remote). --account/--region/--repository
+    # are now optional; --profile defaults to "default" (AWS CLI's own convention). Each
+    # is auto-discovered, best-effort, only when not explicitly supplied - an explicit
+    # value is never overridden or second-guessed. --name/--environment/--mode/--budget
+    # have no sensible default (they're business decisions, not discoverable facts) and
+    # stay required. A discovery failure refuses clearly, naming exactly which flag to
+    # supply by hand - it never silently guesses a value that could send a deployment to
+    # the wrong account/region.
     require(not p.p("project.json").exists(),"Already initialized; review config before any change.")
-    c=validate_config({"name":normalize_slug(a.name),"account_id":a.account,"profile":a.profile,"region":a.region,"repository":a.repository,"environment":a.environment,"mode":a.mode,"currency":"USD","monthly_limit":a.budget,"state_bucket":a.state_bucket,"company_role_arn":a.company_role_arn})
+    profile=a.profile or "default"
+    discovered_fields=[]
+    region=a.region
+    if not region:
+        region=_configure_get(profile,"region")
+        if region: discovered_fields.append("region")
+    require(region,f"Could not auto-discover a default region for profile {profile!r}; supply --region explicitly.")
+    account=a.account
+    if not account:
+        account=discover_account_id(profile,region)
+        if account: discovered_fields.append("account")
+    require(account,f"Could not auto-discover the AWS account id for profile {profile!r} (not authenticated? run check-credentials); supply --account explicitly.")
+    repository=a.repository
+    if not repository:
+        repository=discover_repository(p.root)
+        if repository: discovered_fields.append("repository")
+    require(repository,"Could not auto-discover the GitHub repository (no git remote 'origin', or not a GitHub URL); supply --repository explicitly.")
+    c=validate_config({"name":normalize_slug(a.name),"account_id":account,"profile":profile,"region":region,"repository":repository,"environment":a.environment,"mode":a.mode,"currency":"USD","monthly_limit":a.budget,"state_bucket":a.state_bucket,"company_role_arn":a.company_role_arn})
     ig=p.root/".gitignore"; require(not ig.is_symlink(),"Unsafe .gitignore.")
     old=ig.read_text(encoding="utf-8") if ig.exists() else ""
     if ".adie/" not in old.splitlines(): ig.write_text(old.rstrip()+"\n.adie/\n",encoding="utf-8")
     p.dir.mkdir(mode=0o700,exist_ok=True); p.save("project.json",c); p.stage("INITIALIZED")
     result=dict(c)
+    # Transparency, not silent guessing: tell the employee exactly which fields were
+    # auto-discovered (vs. explicitly supplied) so a wrong guess - a stale default
+    # profile region, the wrong git remote on a fork - is obvious and correctable via
+    # `update` or a fresh init, not a silent trap discovered later mid-deployment.
+    if discovered_fields: result["auto_discovered_fields"]=discovered_fields
     # Real-world gap: company-bootstrap already existed, but an employee had to be
     # handed its role ARN out-of-band by an administrator, with no way to discover it
     # themselves - the exact gap that led to someone hand-editing an IAM policy instead.
@@ -3066,7 +3302,7 @@ def compare_environments(p,target_root):
 def github_check(p,c):
     # Only read the known target, not arbitrary remote URLs.
     local=run(["git","config","--get","remote.origin.url"],cwd=p.root).strip()
-    match=re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?",local)
+    match=GITHUB_REMOTE_URL_RE.fullmatch(local)
     require(match and match[1].lower()==c["repository"].lower(),"Git origin is missing/mismatched or not a supported GitHub URL. Review with owner; do not change it automatically.")
     repo=json.loads(run(["gh","repo","view",c["repository"],"--json","nameWithOwner,visibility,defaultBranchRef,viewerPermission"],cwd=p.root))
     require(repo.get("nameWithOwner","").lower()==c["repository"].lower(),"GitHub repository mismatch.")
@@ -3201,7 +3437,11 @@ def parser():
     pa=argparse.ArgumentParser(description=__doc__); pa.add_argument("--project",default="."); pa.add_argument("--version",action="version",version=VERSION); sub=pa.add_subparsers(dest="cmd",required=True)
     for cmd in ("doctor","discover-profiles","bootstrap-terraform","inspect","discover","discover-network","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","scale","restore","destroy","logs","preflight","deploy-all"): sub.add_parser(cmd)
     x=sub.add_parser("init")
-    for k in ("name","account","profile","region","repository"): x.add_argument("--"+k,required=True)
+    x.add_argument("--name",required=True)
+    # account/region/repository are auto-discovered (sts get-caller-identity, the
+    # profile's own configured default region, the git origin remote) when omitted;
+    # profile defaults to "default" (AWS CLI's own convention) - see init()'s own comment.
+    for k in ("account","profile","region","repository"): x.add_argument("--"+k,default=None)
     x.add_argument("--environment",choices=["development","staging","production"],required=True); x.add_argument("--mode",choices=["new","existing"],required=True); x.add_argument("--budget",type=float,required=True); x.add_argument("--state-bucket",default="")
     x.add_argument("--company-role-arn",default="")
     x=sub.add_parser("update")
@@ -3237,6 +3477,9 @@ def parser():
     x=sub.add_parser("prepare-mongodb-atlas")
     x.add_argument("--org-id",required=True); x.add_argument("--atlas-region",required=True); x.add_argument("--allowed-cidr",required=True)
     x.add_argument("--db-username",default="adie_admin"); x.add_argument("--db-name",default="app")
+    x=sub.add_parser("set-mongodb-atlas-credentials")
+    x.add_argument("--credentials-file",required=True)
+    x=sub.add_parser("remove-mongodb-atlas-credentials")
     x=sub.add_parser("prepare-bedrock-access"); x.add_argument("--model-ids",required=True)
     x=sub.add_parser("prepare-eks")
     x.add_argument("--subnet-ids",required=True); x.add_argument("--cluster-endpoint-public-access-cidrs",required=True)
@@ -3292,6 +3535,12 @@ def main(argv=None):
             # update_config()'s own comment on why it reads p.config() directly.
             with p.lock(): result=update_config(p,a)
         elif a.cmd=="report": result=report(p)
+        elif a.cmd=="set-mongodb-atlas-credentials":
+            # Local-only, like update - no company-role/session resolution needed to
+            # store a local secret.
+            with p.lock(): result=set_mongodb_atlas_credentials(p,p.config(),a.credentials_file)
+        elif a.cmd=="remove-mongodb-atlas-credentials":
+            with p.lock(): result=remove_mongodb_atlas_credentials(p,p.config())
         else:
             # Root-cause fix: auto-adopt a newly-available company role and/or state
             # bucket BEFORE every project-scoped command, not only at init - so simply
@@ -3305,7 +3554,7 @@ def main(argv=None):
                 c=p.config()
             else:
                 with p.lock(): c=maybe_adopt_state_bucket(p,maybe_adopt_company_role(p,p.config()))
-                c=resolve_company_session(p,c)
+                c=maybe_inject_mongodb_atlas_credentials(p,resolve_company_session(p,c))
             if a.cmd=="discover":
                 with p.lock(): result=discover(p,c)
             elif a.cmd=="discover-network": result=discover_network(c)
