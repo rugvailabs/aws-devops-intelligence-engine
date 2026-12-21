@@ -71,6 +71,7 @@ Twelve patterns are fully automatic end to end (plan, approve, provision - with 
 | `mongodb-atlas` | Managed MongoDB | - | - |
 | `bedrock-access` | AI model access grant | - | - |
 | `eks` | Kubernetes cluster | - | - |
+| `cost-alerts` | Monthly budget + unusual-spend email alerts (notify only, cannot cap or stop spending) | - | - |
 
 Anything not in this table - running an app inside EC2/Lightsail/EKS, connecting Amplify to GitHub, SageMaker, messaging, or anything in an existing/already-running account - stays a guided, manual conversation with your agent, not an automatic action. Your agent will tell you clearly when something is guided-only rather than silently doing something else instead.
 
