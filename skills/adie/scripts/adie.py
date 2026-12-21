@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 import datetime as dt
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -267,6 +268,20 @@ PATTERNS = {
         "required_vars": {"trusted_principal_arns": (csv_list, list), "boundary_actions": (csv_list, list)},
         "outputs": ("role_arn", "boundary_policy_arn"),
     },
+    "terraform-state-bootstrap": {
+        # Administrator-run, once per environment (GIndustries gap #6): the self-service
+        # remote-state prerequisite that was previously missing entirely, forcing either a
+        # manual out-of-ADIE bucket creation or a silent downgrade to development/local
+        # state. No IAM resources at all - same review category as static's own bucket,
+        # not company-bootstrap/github-oidc's higher-scrutiny IAM-creating category.
+        "template": ASSETS / "terraform/terraform-state-bootstrap/main.tf",
+        "types": {"aws_s3_bucket", "aws_s3_bucket_public_access_block", "aws_s3_bucket_ownership_controls",
+                  "aws_s3_bucket_versioning", "aws_s3_bucket_server_side_encryption_configuration", "aws_s3_bucket_policy"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-tfstate-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
+        "outputs": ("state_bucket",),
+    },
 }
 # Patterns approved for live execution in this version. A new PATTERNS entry is inert
 # (plan/prepare refuse it via assert_plan) until explicitly added here after its own
@@ -283,7 +298,7 @@ PATTERNS = {
 # whether an IAM Identity Center permission set's own ARN or its AWS-generated role ARN
 # is the correct trusted_principal_arns shape has not been checked against a real
 # Identity Center instance.
-EXECUTABLE_PATTERNS = {"static", "ecs", "dynamodb", "rds-postgres", "lambda", "github-oidc", "ec2", "lightsail", "amplify", "mongodb-atlas", "bedrock-access", "eks", "company-bootstrap"}
+EXECUTABLE_PATTERNS = {"static", "ecs", "dynamodb", "rds-postgres", "lambda", "github-oidc", "ec2", "lightsail", "amplify", "mongodb-atlas", "bedrock-access", "eks", "company-bootstrap", "terraform-state-bootstrap"}
 
 # Per-pattern IAM actions needed to provision + verify-inventory it, derived directly from
 # that pattern's own PATTERNS["types"] resource set (one CreateX/PutX per resource, plus the
@@ -294,7 +309,7 @@ EXECUTABLE_PATTERNS = {"static", "ecs", "dynamodb", "rds-postgres", "lambda", "g
 # terraform apply would hit AccessDenied partway through. mongodb-atlas uses the Atlas
 # provider's own API-key auth, not AWS IAM at all - deliberately empty, not an oversight.
 PATTERN_REQUIRED_ACTIONS = {
-    "static": ["s3:CreateBucket", "s3:PutBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
+    "static": ["s3:CreateBucket", "s3:PutBucketTagging", "s3:GetBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
                "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutBucketPolicy", "s3:GetBucketPolicy",
                "cloudfront:CreateOriginAccessControl", "cloudfront:CreateDistribution", "cloudfront:TagResource", "cloudfront:GetDistribution",
                "acm:RequestCertificate", "acm:DescribeCertificate", "acm:AddTagsToCertificate",
@@ -335,6 +350,9 @@ PATTERN_REQUIRED_ACTIONS = {
     "eks": ["eks:CreateCluster", "eks:DescribeCluster", "eks:TagResource", "eks:CreateNodegroup", "eks:DescribeNodegroup",
             "eks:UpdateNodegroupConfig", "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole",
             "iam:TagRole", "ec2:DescribeSubnets", "ec2:DescribeVpcs"],
+    "terraform-state-bootstrap": ["s3:CreateBucket", "s3:PutBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
+                                  "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutBucketPolicy", "s3:GetBucketPolicy",
+                                  "s3:GetBucketTagging"],
 }
 # GIndustries gap #3: discover() (below) calls resourcegroupstaggingapi:GetResources for
 # every pattern, not just static - but tag:GetResources was only ever listed for static,
@@ -409,6 +427,9 @@ def prepare_company_bootstrap(p, cfg, trusted_principal_arns, patterns):
     actions = derive_boundary_actions(names)
     return prepare_infra("company-bootstrap", p, cfg, trusted_principal_arns=",".join(arns), boundary_actions=",".join(actions))
 
+def prepare_terraform_state_bootstrap(p, cfg):
+    return prepare_infra("terraform-state-bootstrap", p, cfg)
+
 def now(): return dt.datetime.now(dt.timezone.utc)
 def digest(data): return hashlib.sha256(data).hexdigest()
 def canonical(obj):
@@ -458,21 +479,24 @@ def clean_env(config=None):
                        TF_IN_AUTOMATION="1", TF_INPUT="0")
     return env
 
-# Windows-only fallback install locations, checked only when the tool is not already
-# resolvable via PATH. Covers the common "just installed, didn't reopen the terminal"
-# case (PATH changes do not apply to an already-open shell) without claiming to solve
-# this for every tool - only ones with one official, predictable install location.
+TERRAFORM_BIN_NAME = "terraform.exe" if sys.platform == "win32" else "terraform"
+ADIE_BIN_DIR = Path.home() / ".adie" / "bin"
+
+# Fallback install locations, checked only when the tool is not already resolvable via
+# PATH. Covers the common "just installed, didn't reopen the terminal" case (PATH
+# changes do not apply to an already-open shell) without claiming to solve this for
+# every tool - only ones with one official, predictable install location. Cross-platform
+# entries first (ADIE's own no-admin bootstrap directory - see bootstrap_terraform() -
+# and the common ~/.local/bin convention); Windows-only package-manager locations after.
+FALLBACK_TOOL_PATHS = {
+    "terraform": [str(ADIE_BIN_DIR / TERRAFORM_BIN_NAME), str(Path.home() / ".local" / "bin" / TERRAFORM_BIN_NAME)],
+}
 WINDOWS_FALLBACK_TOOL_PATHS = {
     "aws": [r"C:\Program Files\Amazon\AWSCLIV2\aws.exe"],
     # GIndustries gap #8: shutil.which() only sees what's on *this* process's inherited
-    # PATH - a Terraform installed via a no-admin-rights method (Scoop, a manual zip
-    # unpacked by hand, or the user-local ~/.adie/bin ADIE itself may place a binary in)
-    # is real and usable but invisible to Git Bash/PowerShell until the terminal is
-    # reopened. Check the well-known no-admin install locations directly, same spirit as
-    # the existing aws.exe fallback above - presence only, never claims a version is safe.
-    "terraform": [str(Path.home() / ".adie" / "bin" / "terraform.exe"),
-                  str(Path.home() / "scoop" / "shims" / "terraform.exe"),
-                  r"C:\ProgramData\chocolatey\bin\terraform.exe"],
+    # PATH - a Terraform installed via a no-admin-rights method (Scoop or chocolatey) is
+    # real and usable but invisible to Git Bash/PowerShell until the terminal is reopened.
+    "terraform": [str(Path.home() / "scoop" / "shims" / "terraform.exe"), r"C:\ProgramData\chocolatey\bin\terraform.exe"],
 }
 
 def locate_tool(name):
@@ -480,10 +504,64 @@ def locate_tool(name):
     # tool exists but subprocess.run still needs the full path to execute it reliably.
     found = shutil.which(name)
     if found: return found, True
+    for candidate in FALLBACK_TOOL_PATHS.get(name, []):
+        if Path(candidate).is_file(): return candidate, False
     if sys.platform == "win32":
         for candidate in WINDOWS_FALLBACK_TOOL_PATHS.get(name, []):
             if Path(candidate).is_file(): return candidate, False
     return None, False
+
+# Pinned deliberately (not auto-discovered) - every Terraform module here already
+# requires ">= 1.10, < 2.0", so any 1.10.x+ patch satisfies it. Bump only when a newer
+# release is specifically verified, same discipline as every other hardcoded version
+# fact in this file.
+TERRAFORM_BOOTSTRAP_VERSION = "1.10.3"
+TERRAFORM_BOOTSTRAP_MAX_BYTES = 200 * 1024 * 1024
+
+def _terraform_release_platform():
+    if sys.platform == "win32": os_name = "windows"
+    elif sys.platform == "darwin": os_name = "darwin"
+    elif sys.platform.startswith("linux"): os_name = "linux"
+    else: raise Refusal(f"No automatic Terraform install for this platform ({sys.platform}); "
+                         f"download manually from https://releases.hashicorp.com/terraform/ and place the binary in {ADIE_BIN_DIR}.")
+    machine = platform.machine().lower()
+    if machine in ("amd64", "x86_64"): arch = "amd64"
+    elif machine in ("arm64", "aarch64"): arch = "arm64"
+    else: raise Refusal(f"No automatic Terraform install for this architecture ({machine!r}); "
+                         f"download manually from https://releases.hashicorp.com/terraform/ and place the binary in {ADIE_BIN_DIR}.")
+    return os_name, arch
+
+def bootstrap_terraform():
+    # GIndustries gap #7: Terraform was missing and the user had no admin rights to
+    # install it system-wide. Downloads the official HashiCorp release - releases.
+    # hashicorp.com is hardcoded, never user-suppliable - checksum-verified against
+    # HashiCorp's own published SHA256SUMS before anything is written, and places only
+    # the single binary into a user-owned directory; no admin/sudo needed anywhere. Never
+    # executes the downloaded file - only locate_tool()'s existing fallback path (above)
+    # picks it up afterward, the same way any pre-installed terraform would be found.
+    existing, _ = locate_tool("terraform")
+    if existing: return {"status": "ALREADY_PRESENT", "path": existing}
+    os_name, arch = _terraform_release_platform()
+    version = TERRAFORM_BOOTSTRAP_VERSION
+    base = f"https://releases.hashicorp.com/terraform/{version}"
+    zip_name = f"terraform_{version}_{os_name}_{arch}.zip"
+    with urllib.request.urlopen(f"{base}/terraform_{version}_SHA256SUMS", timeout=30) as resp:
+        sums_text = resp.read(1024 * 1024).decode("utf-8", "strict")
+    expected = next((parts[0] for line in sums_text.splitlines() if len(parts := line.split()) == 2 and parts[1] == zip_name), None)
+    require(expected, f"Could not find a published checksum for {zip_name!r}; download manually from {base}/ and verify yourself.")
+    with urllib.request.urlopen(f"{base}/{zip_name}", timeout=120) as resp:
+        payload = resp.read(TERRAFORM_BOOTSTRAP_MAX_BYTES + 1)
+    require(len(payload) <= TERRAFORM_BOOTSTRAP_MAX_BYTES, "Downloaded file unexpectedly large; refusing.")
+    require(digest(payload) == expected, "Checksum mismatch - downloaded file does not match HashiCorp's published SHA256SUMS; refusing to install.")
+    with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+        require(TERRAFORM_BIN_NAME in zf.namelist(), f"Expected {TERRAFORM_BIN_NAME!r} inside the release archive; refusing to extract an unexpected layout.")
+        data = zf.read(TERRAFORM_BIN_NAME)
+    ADIE_BIN_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    dest = ADIE_BIN_DIR / TERRAFORM_BIN_NAME
+    dest.write_bytes(data)
+    if sys.platform != "win32": dest.chmod(0o755)
+    return {"status": "INSTALLED", "path": str(dest), "version": version,
+            "note": "If this isn't picked up immediately, close and reopen your terminal."}
 
 def _tf_json_failure_detail(stdout):
     # GIndustries gap #12: a `-json` machine-readable run (currently only `terraform
@@ -851,10 +929,12 @@ def prepare_infra(pattern,p,cfg,**opts):
     require(not p.tf.exists(),"Terraform directory already exists; inspect/reconcile, do not overwrite.")
     # GIndustries gap #6: refuse clearly with a concrete next step rather than leaving
     # staging/production silently blocked with no path forward - ask an administrator to
-    # either run company-bootstrap's Terraform-state-bootstrap pattern (see ADMIN-GUIDE.md)
-    # or hand over an already-provisioned encrypted remote state bucket. Never silently
-    # fall back to development - that's a human workaround this message should prevent.
-    require(cfg["environment"]=="development" or cfg.get("state_bucket"),
+    # either run the terraform-state-bootstrap pattern (see ADMIN-GUIDE.md) or hand over
+    # an already-provisioned encrypted remote state bucket. Never silently fall back to
+    # development - that's a human workaround this message should prevent. terraform-
+    # state-bootstrap itself is exempt: it creates that very bucket, so it cannot be
+    # required to already have one - it always runs as local state for itself.
+    require(pattern=="terraform-state-bootstrap" or cfg["environment"]=="development" or cfg.get("state_bucket"),
             "Staging/production require an administrator-provisioned encrypted remote state bucket. "
             "Ask your administrator to provision one (see docs/ADMIN-GUIDE.md) and pass it via --state-bucket; "
             "do not switch --environment to development as a workaround.")
@@ -1458,6 +1538,18 @@ def verify_amplify_inventory(p,cfg):
     require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"App tags mismatch.")
     return inv
 
+def verify_terraform_state_bootstrap_inventory(p,cfg):
+    inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
+    name=f"adie-{cfg['account_id']}-tfstate-{cfg['environment']}"
+    require(inv["state_bucket"]==name,"Unexpected resource identifiers.")
+    args=("--bucket",name,"--expected-bucket-owner",cfg["account_id"])
+    block=aws(cfg,"s3api","get-public-access-block",*args).get("PublicAccessBlockConfiguration",{})
+    require(all(block.get(k) is True for k in ("BlockPublicAcls","IgnorePublicAcls","BlockPublicPolicy","RestrictPublicBuckets")),"State bucket is missing public access controls.")
+    require(aws(cfg,"s3api","get-bucket-versioning",*args).get("Status")=="Enabled","State bucket versioning required.")
+    tags={t["Key"]:t["Value"] for t in aws(cfg,"s3api","get-bucket-tagging",*args).get("TagSet",[])}
+    require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"State bucket tags mismatch.")
+    return inv
+
 def verify_github_oidc_inventory(p,cfg):
     inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
     name=f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
@@ -1519,6 +1611,7 @@ INVENTORY_VERIFIERS = {
     "github-oidc": verify_github_oidc_inventory, "mongodb-atlas": verify_mongodb_atlas_inventory,
     "bedrock-access": verify_bedrock_access_inventory, "eks": verify_eks_inventory,
     "company-bootstrap": verify_company_bootstrap_inventory,
+    "terraform-state-bootstrap": verify_terraform_state_bootstrap_inventory,
 }
 RELEASE_ADAPTERS = {
     "static": {"prepare_release": prepare_static_release, "deploy": deploy_static,
@@ -1601,6 +1694,9 @@ def doctor():
             "hostname":platform.node(),"home":str(Path.home()),
             "note":"Presence only. Verify versions from trusted installers and authenticate separately. hostname/home help confirm you're in the terminal you think you're in - e.g. a browser-based remote shell will show a different hostname/home than your own machine."}
     if path_warnings: result["path_warnings"]=path_warnings
+    # GIndustries gap #7: point at the no-admin self-install path instead of leaving
+    # "terraform: false" as a dead end for someone without system admin rights.
+    if not tools["terraform"]: result["terraform_missing_hint"]="Run `bootstrap-terraform` for a no-admin-rights, checksum-verified install - no system administrator needed."
     return result
 
 def _configure_get(profile,key):
@@ -2148,7 +2244,7 @@ def iam_template(p,c):
 
 def parser():
     pa=argparse.ArgumentParser(description=__doc__); pa.add_argument("--project",default="."); pa.add_argument("--version",action="version",version=VERSION); sub=pa.add_subparsers(dest="cmd",required=True)
-    for cmd in ("doctor","discover-profiles","inspect","discover","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","scale","restore","destroy","logs","preflight","deploy-all"): sub.add_parser(cmd)
+    for cmd in ("doctor","discover-profiles","bootstrap-terraform","inspect","discover","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","scale","restore","destroy","logs","preflight","deploy-all"): sub.add_parser(cmd)
     x=sub.add_parser("init")
     for k in ("name","account","profile","region","repository"): x.add_argument("--"+k,required=True)
     x.add_argument("--environment",choices=["development","staging","production"],required=True); x.add_argument("--mode",choices=["new","existing"],required=True); x.add_argument("--budget",type=float,required=True); x.add_argument("--state-bucket",default="")
@@ -2156,7 +2252,7 @@ def parser():
     x=sub.add_parser("update")
     x.add_argument("--monthly-limit",type=float,default=None); x.add_argument("--state-bucket",default=None)
     x.add_argument("--company-role-arn",default=None); x.add_argument("--repository",default=None)
-    x=sub.add_parser("plan"); x.add_argument("--pattern",choices=["static","ecs","dynamodb","rds-postgres","lambda","github-oidc","ec2","lightsail","amplify","mongodb-atlas","bedrock-access","eks","company-bootstrap","guided"],required=True); x.add_argument("--estimate",type=float,required=True); x.add_argument("--priced-on",required=True); x.add_argument("--source",required=True); x.add_argument("--assumptions",required=True)
+    x=sub.add_parser("plan"); x.add_argument("--pattern",choices=["static","ecs","dynamodb","rds-postgres","lambda","github-oidc","ec2","lightsail","amplify","mongodb-atlas","bedrock-access","eks","company-bootstrap","terraform-state-bootstrap","guided"],required=True); x.add_argument("--estimate",type=float,required=True); x.add_argument("--priced-on",required=True); x.add_argument("--source",required=True); x.add_argument("--assumptions",required=True)
     x=sub.add_parser("prepare-static"); x.add_argument("--spa",action="store_true")
     x.add_argument("--domain-name",default=""); x.add_argument("--hosted-zone-id",default="")
     x=sub.add_parser("prepare-ecs")
@@ -2188,7 +2284,10 @@ def parser():
     x.add_argument("--instance-types",default="t3.medium"); x.add_argument("--desired-size",type=int,default=2)
     x.add_argument("--min-size",type=int,default=1); x.add_argument("--max-size",type=int,default=3)
     x=sub.add_parser("prepare-company-bootstrap"); x.add_argument("--trusted-principal-arns",required=True)
-    x.add_argument("--patterns",default=",".join(sorted(EXECUTABLE_PATTERNS-{"company-bootstrap"})))
+    # terraform-state-bootstrap is admin-run, same as company-bootstrap itself - excluded
+    # from the default employee-role boundary for the same least-privilege reason.
+    x.add_argument("--patterns",default=",".join(sorted(EXECUTABLE_PATTERNS-{"company-bootstrap","terraform-state-bootstrap"})))
+    sub.add_parser("prepare-terraform-state-bootstrap")
     for cmd in ("prepare-stop","prepare-start","prepare-backup"): sub.add_parser(cmd)
     x=sub.add_parser("prepare-scale"); x.add_argument("--desired-count",type=int,default=None)
     x.add_argument("--desired-size",type=int,default=None); x.add_argument("--min-size",type=int,default=None); x.add_argument("--max-size",type=int,default=None)
@@ -2212,6 +2311,7 @@ def main(argv=None):
         p=Project(a.project)
         if a.cmd=="doctor": result=doctor()
         elif a.cmd=="discover-profiles": result=discover_profiles()
+        elif a.cmd=="bootstrap-terraform": result=bootstrap_terraform()
         elif a.cmd=="check-credentials": result=check_credentials(a.profile)
         elif a.cmd=="inspect": result=inspect(p.root)
         elif a.cmd=="init":
@@ -2269,6 +2369,8 @@ def main(argv=None):
                                                      instance_types=a.instance_types,desired_size=a.desired_size,min_size=a.min_size,max_size=a.max_size)
             elif a.cmd=="prepare-company-bootstrap":
                 with p.lock(): result=prepare_company_bootstrap(p,c,a.trusted_principal_arns,a.patterns)
+            elif a.cmd=="prepare-terraform-state-bootstrap":
+                with p.lock(): result=prepare_terraform_state_bootstrap(p,c)
             elif a.cmd=="tf-plan":
                 with p.lock(): result=prepare_tf_plan(p,c)
             elif a.cmd=="approve":

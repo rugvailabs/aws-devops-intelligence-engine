@@ -1,8 +1,8 @@
 """Offline regression tests. No cloud calls are permitted."""
-import argparse, datetime as dt, importlib.util, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
+import argparse, datetime as dt, importlib.util, io, json, os, re, shutil, subprocess, sys, tempfile, unittest, zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 ROOT=Path(__file__).resolve().parents[1]
 SCRIPT=ROOT/"skills/adie/scripts/adie.py"
 spec=importlib.util.spec_from_file_location("adie",SCRIPT)
@@ -2075,6 +2075,50 @@ class TestADIE(unittest.TestCase):
         with patch.object(adie,"run",return_value="{}") as run:
             adie.tf_run(self.p,CFG,"apply","-json",diagnose_json=True)
         self.assertTrue(run.call_args.kwargs.get("diagnose_json"))
+
+    # --- GIndustries gap #7: no-admin-rights Terraform self-install ----------------
+    def test_bootstrap_terraform_already_present(self):
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)):
+            result=adie.bootstrap_terraform()
+        self.assertEqual(result,{"status":"ALREADY_PRESENT","path":"/usr/bin/terraform"})
+    def test_bootstrap_terraform_unsupported_architecture_refused(self):
+        with patch.object(adie,"locate_tool",return_value=(None,False)), \
+             patch.object(adie.platform,"machine",return_value="mips"):
+            with self.assertRaisesRegex(adie.Refusal,"architecture"):
+                adie.bootstrap_terraform()
+    def test_bootstrap_terraform_downloads_verifies_and_installs(self):
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,"w") as zf: zf.writestr(adie.TERRAFORM_BIN_NAME,b"fake terraform binary contents")
+        payload=buf.getvalue(); checksum=adie.digest(payload)
+        os_name,arch=adie._terraform_release_platform()
+        zip_name=f"terraform_{adie.TERRAFORM_BOOTSTRAP_VERSION}_{os_name}_{arch}.zip"
+        cm1,cm2=MagicMock(),MagicMock()
+        cm1.__enter__.return_value.read.return_value=f"{checksum}  {zip_name}\n".encode()
+        cm2.__enter__.return_value.read.return_value=payload
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin_dir=Path(tmp)/"bin"
+            with patch.object(adie,"locate_tool",return_value=(None,False)), \
+                 patch.object(adie,"ADIE_BIN_DIR",fake_bin_dir), \
+                 patch.object(adie.urllib.request,"urlopen",side_effect=[cm1,cm2]):
+                result=adie.bootstrap_terraform()
+            self.assertEqual(result["status"],"INSTALLED")
+            self.assertEqual((fake_bin_dir/adie.TERRAFORM_BIN_NAME).read_bytes(),b"fake terraform binary contents")
+    def test_bootstrap_terraform_checksum_mismatch_refused(self):
+        os_name,arch=adie._terraform_release_platform()
+        zip_name=f"terraform_{adie.TERRAFORM_BOOTSTRAP_VERSION}_{os_name}_{arch}.zip"
+        cm1,cm2=MagicMock(),MagicMock()
+        cm1.__enter__.return_value.read.return_value=f"{'0'*64}  {zip_name}\n".encode()
+        cm2.__enter__.return_value.read.return_value=b"irrelevant payload"
+        with patch.object(adie,"locate_tool",return_value=(None,False)), \
+             patch.object(adie.urllib.request,"urlopen",side_effect=[cm1,cm2]):
+            with self.assertRaisesRegex(adie.Refusal,"Checksum mismatch"):
+                adie.bootstrap_terraform()
+    def test_bootstrap_terraform_cli_registered(self):
+        self.assertEqual(adie.parser().parse_args(["bootstrap-terraform"]).cmd,"bootstrap-terraform")
+    def test_doctor_hints_bootstrap_terraform_when_missing(self):
+        with patch.object(adie,"locate_tool",side_effect=lambda n:(None,False) if n=="terraform" else ("/x",True)):
+            result=adie.doctor()
+        self.assertIn("bootstrap-terraform",result["terraform_missing_hint"])
     def test_doctor_reports_hostname_and_home(self):
         result=adie.doctor()
         self.assertIn("hostname",result); self.assertIn("home",result)
@@ -2597,5 +2641,69 @@ class TestADIE(unittest.TestCase):
     def test_prepare_company_bootstrap_cli_registered(self):
         ns=adie.parser().parse_args(["prepare-company-bootstrap","--trusted-principal-arns","arn:aws:iam::123456789012:role/Deployers"])
         self.assertEqual(ns.trusted_principal_arns,"arn:aws:iam::123456789012:role/Deployers")
-        self.assertEqual(set(ns.patterns.split(",")),adie.EXECUTABLE_PATTERNS-{"company-bootstrap"})
+        self.assertEqual(set(ns.patterns.split(",")),adie.EXECUTABLE_PATTERNS-{"company-bootstrap","terraform-state-bootstrap"})
+
+    # --- GIndustries gap #6: self-service Terraform remote-state bootstrap ---------
+    def planned_terraform_state_bootstrap(self,environment="development"):
+        cfg=CFG|{"environment":environment}
+        plan=adie.plan_object(cfg,adie.inspect(self.root),args(pattern="terraform-state-bootstrap"))
+        self.p.save("plan.json",plan)
+        return cfg,plan
+    def test_terraform_state_bootstrap_in_executable_patterns(self):
+        self.assertIn("terraform-state-bootstrap",adie.EXECUTABLE_PATTERNS)
+    def test_terraform_state_bootstrap_plan_pattern_cli_registered(self):
+        self.assertEqual(adie.parser().parse_args(["plan","--pattern","terraform-state-bootstrap","--estimate","1",
+                                                     "--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"terraform-state-bootstrap")
+    def test_prepare_terraform_state_bootstrap_cli_registered(self):
+        self.assertEqual(adie.parser().parse_args(["prepare-terraform-state-bootstrap"]).cmd,"prepare-terraform-state-bootstrap")
+    @patch.object(adie,"identity",return_value=IDENT)
+    def test_prepare_terraform_state_bootstrap_builds_tfvars(self, _):
+        cfg,_=self.planned_terraform_state_bootstrap()
+        result=adie.prepare_terraform_state_bootstrap(self.p,cfg)
+        v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
+        self.assertEqual(v["resource_name"],"adie-123456789012-tfstate-development")
+        self.assertIn("terraform_directory",result)
+    @patch.object(adie,"identity",return_value=IDENT)
+    def test_prepare_terraform_state_bootstrap_exempt_from_remote_state_requirement(self, _):
+        # The pattern that creates the state bucket can't be required to already have
+        # one - unlike every other pattern, it must succeed for staging/production with
+        # no --state-bucket set, and never write a backend.tf for itself.
+        cfg,_=self.planned_terraform_state_bootstrap(environment="production")
+        adie.prepare_terraform_state_bootstrap(self.p,cfg)
+        self.assertFalse((self.p.tf/"backend.tf").exists())
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"verify_inventory")
+    def test_terraform_state_bootstrap_mock_infra_provision(self, inv, tf, _):
+        cfg,plan=self.planned_terraform_state_bootstrap()
+        adie.prepare_terraform_state_bootstrap(self.p,cfg)
+        binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.state","change":{"actions":["create"]}}]}
+        review={"kind":"infra","identity":IDENT,"config":adie.fingerprint(cfg),"architecture":adie.fingerprint(plan),
+                "files":adie.verify_infra_inputs("terraform-state-bootstrap",self.p,cfg),"plan_file_sha256":adie.filehash(binary),
+                "changes":["aws_s3_bucket.state"],"cost":plan["cost"]}
+        self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
+        tf.side_effect=[json.dumps(doc),"",json.dumps({"state_bucket":{"value":"adie-123456789012-tfstate-development"}})]
+        result=adie.provision(self.p,cfg)
+        self.assertEqual(result["state_bucket"],"adie-123456789012-tfstate-development")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_verify_terraform_state_bootstrap_inventory_checks_tags_and_controls(self, aws, _):
+        name="adie-123456789012-tfstate-development"
+        inv={"config":adie.fingerprint(CFG),"state_bucket":name}
+        self.p.save("inventory.json",inv)
+        aws.side_effect=[{"PublicAccessBlockConfiguration":{"BlockPublicAcls":True,"IgnorePublicAcls":True,"BlockPublicPolicy":True,"RestrictPublicBuckets":True}},
+                          {"Status":"Enabled"},
+                          {"TagSet":[{"Key":"ADIEProject","Value":"demo"},{"Key":"Environment","Value":"development"}]}]
+        result=adie.verify_terraform_state_bootstrap_inventory(self.p,CFG)
+        self.assertEqual(result,inv)
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_verify_terraform_state_bootstrap_inventory_refuses_missing_versioning(self, aws, _):
+        name="adie-123456789012-tfstate-development"
+        self.p.save("inventory.json",{"config":adie.fingerprint(CFG),"state_bucket":name})
+        aws.side_effect=[{"PublicAccessBlockConfiguration":{"BlockPublicAcls":True,"IgnorePublicAcls":True,"BlockPublicPolicy":True,"RestrictPublicBuckets":True}},
+                          {"Status":"Suspended"}]
+        with self.assertRaisesRegex(adie.Refusal,"versioning"):
+            adie.verify_terraform_state_bootstrap_inventory(self.p,CFG)
 if __name__=="__main__": unittest.main()
