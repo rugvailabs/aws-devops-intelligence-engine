@@ -2032,4 +2032,417 @@ class TestADIE(unittest.TestCase):
     def test_identity_auth_failure_gives_sso_guidance_and_resumes(self, _, __):
         with self.assertRaisesRegex(adie.Refusal,"aws sso login --profile sandbox"):
             adie.identity(CFG)
+
+    # --- Company role: config validation, session tags, deterministic naming -----
+    def test_company_role_arn_accepted_when_same_account(self):
+        c=adie.validate_config({**CFG,"company_role_arn":"arn:aws:iam::123456789012:role/adie-deploy-development"})
+        self.assertEqual(c["company_role_arn"],"arn:aws:iam::123456789012:role/adie-deploy-development")
+    def test_company_role_arn_rejected_wrong_account(self):
+        with self.assertRaisesRegex(adie.Refusal,"company_role_arn"):
+            adie.validate_config({**CFG,"company_role_arn":"arn:aws:iam::999999999999:role/adie-deploy-development"})
+    def test_company_role_arn_rejected_malformed(self):
+        with self.assertRaisesRegex(adie.Refusal,"company_role_arn"):
+            adie.validate_config({**CFG,"company_role_arn":"not-an-arn"})
+    def test_company_role_arn_absent_is_fine(self):
+        self.assertNotIn("company_role_arn",adie.validate_config(dict(CFG)))
+    def test_session_tags_from_cfg(self):
+        self.assertEqual(adie.session_tags(CFG),{"Project":"demo","Environment":"development"})
+    def test_deterministic_session_name_stable_and_distinct(self):
+        role="arn:aws:iam::123456789012:role/adie-deploy-development"
+        n1=adie.deterministic_session_name(CFG,role); n2=adie.deterministic_session_name(CFG,role)
+        self.assertEqual(n1,n2); self.assertRegex(n1,r"^adie-[0-9a-f]{32}$")
+        other=adie.deterministic_session_name({**CFG,"environment":"production"},role)
+        self.assertNotEqual(n1,other)
+    def test_near_expiry_true_within_skew_false_far_future(self):
+        soon=(adie.now()+dt.timedelta(seconds=60)).isoformat()
+        far=(adie.now()+dt.timedelta(hours=1)).isoformat()
+        self.assertTrue(adie.near_expiry(soon)); self.assertFalse(adie.near_expiry(far))
+        self.assertTrue(adie.near_expiry("not-a-timestamp"))
+
+    # --- Company role: assume-role call shape, caching, refresh -------------------
+    CC={**CFG,"company_role_arn":"arn:aws:iam::123456789012:role/adie-deploy-development"}
+    @patch.object(adie,"aws")
+    def test_assume_company_role_call_shape_and_return(self, aws):
+        aws.return_value={"Credentials":{"AccessKeyId":"ASIAEXAMPLE","SecretAccessKey":"s3cr3t","SessionToken":"tok","Expiration":"2099-01-01T00:00:00+00:00"}}
+        creds=adie.assume_company_role(self.CC,self.CC["company_role_arn"])
+        self.assertEqual(creds["AccessKeyId"],"ASIAEXAMPLE")
+        call_args=aws.call_args.args
+        self.assertEqual(call_args[:4],(self.CC,"sts","assume-role","--role-arn"))
+        self.assertIn("--role-session-name",call_args)
+        self.assertIn("--tags",call_args)
+        self.assertIn("Key=Project,Value=demo",call_args)
+        self.assertIn("Key=Environment,Value=development",call_args)
+    @patch.object(adie,"aws",return_value={"Credentials":{"AccessKeyId":"x"}})
+    def test_assume_company_role_refuses_malformed_response(self, _):
+        with self.assertRaisesRegex(adie.Refusal,"Malformed"):
+            adie.assume_company_role(self.CC,self.CC["company_role_arn"])
+    def test_company_identity_session_caches_until_near_expiry(self):
+        far={"AccessKeyId":"a","SecretAccessKey":"b","SessionToken":"c","Expiration":(adie.now()+dt.timedelta(hours=1)).isoformat()}
+        with patch.object(adie,"assume_company_role",return_value=far) as mocked:
+            first=adie.company_identity_session(self.p,self.CC)
+            second=adie.company_identity_session(self.p,self.CC)
+            self.assertEqual(mocked.call_count,1)
+        self.assertEqual(first["AccessKeyId"],"a"); self.assertEqual(second["AccessKeyId"],"a")
+    def test_company_identity_session_refreshes_when_near_expiry(self):
+        soon={"AccessKeyId":"old","SecretAccessKey":"b","SessionToken":"c","Expiration":(adie.now()+dt.timedelta(seconds=10)).isoformat()}
+        fresh={"AccessKeyId":"new","SecretAccessKey":"b","SessionToken":"c","Expiration":(adie.now()+dt.timedelta(hours=1)).isoformat()}
+        with patch.object(adie,"assume_company_role",side_effect=[soon,fresh]):
+            adie.company_identity_session(self.p,self.CC)
+            second=adie.company_identity_session(self.p,self.CC)
+        self.assertEqual(second["AccessKeyId"],"new")
+    def test_company_identity_session_refreshes_on_config_change(self):
+        creds={"AccessKeyId":"a","SecretAccessKey":"b","SessionToken":"c","Expiration":(adie.now()+dt.timedelta(hours=1)).isoformat()}
+        with patch.object(adie,"assume_company_role",return_value=creds) as mocked:
+            adie.company_identity_session(self.p,self.CC)
+            adie.company_identity_session(self.p,{**self.CC,"environment":"staging","monthly_limit":99})
+            self.assertEqual(mocked.call_count,2)
+    def test_resolve_company_session_unaffected_without_company_role_arn(self):
+        self.assertIs(adie.resolve_company_session(self.p,CFG),CFG)
+    def test_resolve_company_session_augments_cfg(self):
+        creds={"AccessKeyId":"a","SecretAccessKey":"b","SessionToken":"c","Expiration":(adie.now()+dt.timedelta(hours=1)).isoformat()}
+        with patch.object(adie,"assume_company_role",return_value=creds):
+            augmented=adie.resolve_company_session(self.p,self.CC)
+        self.assertEqual(augmented["_session_access_key_id"],"a")
+        self.assertEqual(augmented["name"],"demo")
+
+    # --- Company role: fingerprint stability, credential selection, audit fields --
+    def test_fingerprint_ignores_underscore_prefixed_keys(self):
+        self.assertEqual(adie.fingerprint({"a":1,"_b":2}),adie.fingerprint({"a":1}))
+    def test_fingerprint_cfg_stable_across_session_augmentation(self):
+        augmented={**CFG,"_session_access_key_id":"a","_session_secret_access_key":"b","_session_token":"c"}
+        self.assertEqual(adie.fingerprint(CFG),adie.fingerprint(augmented))
+    @patch.object(adie,"run",return_value='{"Account":"123456789012"}\n')
+    def test_aws_omits_profile_flag_when_session_credentials_present(self, run):
+        augmented={**CFG,"_session_access_key_id":"a","_session_secret_access_key":"b","_session_token":"c"}
+        adie.aws(augmented,"sts","get-caller-identity")
+        cli_args=run.call_args.args[0]
+        self.assertNotIn("--profile",cli_args); self.assertIn("sts",cli_args)
+    @patch.object(adie,"run",return_value='{"Account":"123456789012"}\n')
+    def test_aws_uses_profile_flag_without_session_credentials(self, run):
+        adie.aws(CFG,"sts","get-caller-identity")
+        cli_args=run.call_args.args[0]
+        self.assertIn("--profile",cli_args); self.assertIn("sandbox",cli_args)
+    def test_clean_env_session_credentials_omit_profile(self):
+        augmented={**CFG,"_session_access_key_id":"a","_session_secret_access_key":"b","_session_token":"c"}
+        env=adie.clean_env(augmented)
+        self.assertEqual(env["AWS_ACCESS_KEY_ID"],"a"); self.assertEqual(env["AWS_SESSION_TOKEN"],"c")
+        self.assertNotIn("AWS_PROFILE",env)
+    def test_clean_env_profile_without_session_credentials(self):
+        env=adie.clean_env(CFG)
+        self.assertEqual(env["AWS_PROFILE"],"sandbox"); self.assertNotIn("AWS_ACCESS_KEY_ID",env)
+    @patch.object(adie,"aws",return_value={"Account":"123456789012","Arn":"arn:aws:sts::123456789012:assumed-role/adie-deploy-development/x"})
+    def test_identity_embeds_assumed_role_and_session_tags(self, _):
+        ident=adie.identity(self.CC)
+        self.assertEqual(ident["assumed_role_arn"],self.CC["company_role_arn"])
+        self.assertEqual(ident["session_tags"],{"Project":"demo","Environment":"development"})
+    @patch.object(adie,"aws",return_value={"Account":"123456789012","Arn":"arn:aws:sts::123456789012:assumed-role/x/y"})
+    def test_identity_omits_company_fields_without_company_role_arn(self, _):
+        ident=adie.identity(CFG)
+        self.assertNotIn("assumed_role_arn",ident); self.assertNotIn("session_tags",ident)
+    def test_init_cli_registers_company_role_arn_flag(self):
+        ns=adie.parser().parse_args(["init","--name","demo","--account","123456789012","--profile","sandbox",
+                                      "--region","ap-south-1","--repository","example/demo","--environment","development",
+                                      "--mode","new","--budget","30"])
+        self.assertEqual(ns.company_role_arn,"")
+        ns2=adie.parser().parse_args(["init","--name","demo","--account","123456789012","--profile","sandbox",
+                                      "--region","ap-south-1","--repository","example/demo","--environment","development",
+                                      "--mode","new","--budget","30","--company-role-arn","arn:aws:iam::123456789012:role/adie-deploy-development"])
+        self.assertEqual(ns2.company_role_arn,"arn:aws:iam::123456789012:role/adie-deploy-development")
+    def test_init_persists_company_role_arn(self):
+        root2=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,root2,ignore_errors=True)
+        p2=adie.Project(root2)
+        a=argparse.Namespace(name="demo",account="123456789012",profile="sandbox",region="ap-south-1",repository="example/demo",
+                              environment="development",mode="new",budget=30,state_bucket="",company_role_arn="arn:aws:iam::123456789012:role/adie-deploy-development")
+        c=adie.init(p2,a)
+        self.assertEqual(c["company_role_arn"],"arn:aws:iam::123456789012:role/adie-deploy-development")
+        self.assertEqual(p2.get("project.json")["company_role_arn"],a.company_role_arn)
+
+    # --- Permission preflight: PATTERN_REQUIRED_ACTIONS completeness ---------------
+    def test_pattern_required_actions_covers_every_executable_pattern(self):
+        # company-bootstrap is exempt: preflight_permissions() checks whether an
+        # already-bootstrapped company role's boundary covers a product pattern - it
+        # isn't meaningful for bootstrapping the boundary itself, which the admin runs
+        # with their own direct AWS access, not a company_role_arn session.
+        self.assertEqual(set(adie.PATTERN_REQUIRED_ACTIONS),adie.EXECUTABLE_PATTERNS-{"company-bootstrap"})
+    def test_pattern_required_actions_are_service_colon_action_shaped(self):
+        for pattern,actions in adie.PATTERN_REQUIRED_ACTIONS.items():
+            for action in actions:
+                self.assertRegex(action,r"^[a-z0-9-]+:[A-Za-z]+$",f"{pattern}: {action!r} doesn't look like service:Action")
+
+    # --- Permission preflight: simulate-principal-policy call shape, allow/deny ---
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_preflight_allowed_path(self, aws, _):
+        aws.return_value={"EvaluationResults":[{"EvalActionName":a,"EvalDecision":"allowed"} for a in adie.PATTERN_REQUIRED_ACTIONS["dynamodb"]]}
+        result=adie.preflight_permissions(CFG,"dynamodb")
+        self.assertEqual(result["result"],"ALLOWED")
+        call_args=aws.call_args.args
+        self.assertEqual(call_args[:3],(CFG,"iam","simulate-principal-policy"))
+        self.assertIn("--policy-source-arn",call_args); self.assertIn(IDENT["arn"],call_args)
+        self.assertIn("--context-entries",call_args)
+        self.assertTrue(any("aws:PrincipalTag/Project" in a and "demo" in a for a in call_args))
+        self.assertTrue(any("aws:PrincipalTag/Environment" in a and "development" in a for a in call_args))
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_preflight_denied_path_lists_missing_actions(self, aws, _):
+        actions=adie.PATTERN_REQUIRED_ACTIONS["dynamodb"]
+        aws.return_value={"EvaluationResults":[{"EvalActionName":a,"EvalDecision":"allowed" if a!=actions[0] else "explicitDeny"} for a in actions]}
+        with self.assertRaisesRegex(adie.Refusal,re.escape(actions[0])):
+            adie.preflight_permissions(CFG,"dynamodb")
+    @patch.object(adie,"aws")
+    def test_preflight_skips_pattern_with_no_action_list(self, aws):
+        result=adie.preflight_permissions(CFG,"mongodb-atlas")
+        self.assertEqual(result["result"],"SKIPPED_NOT_APPLICABLE")
+        aws.assert_not_called()
+
+    # --- Permission preflight wiring: only active under the company-role model ----
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"preflight_permissions")
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"verify_infra_inputs",return_value={})
+    @patch.object(adie,"verify_state_bucket")
+    @patch.object(adie,"check_changes",return_value=[])
+    def test_prepare_tf_plan_skips_preflight_without_company_role_arn(self, _cc, _vsb, _vii, tf_run, preflight, _ident):
+        self.p.tf.mkdir(parents=True); (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        tf_run.return_value='{"resource_changes":[]}'
+        self.planned()
+        adie.prepare_tf_plan(self.p,CFG)
+        preflight.assert_not_called()
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"preflight_permissions",return_value={"result":"ALLOWED"})
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"verify_infra_inputs",return_value={})
+    @patch.object(adie,"verify_state_bucket")
+    @patch.object(adie,"check_changes",return_value=[])
+    def test_prepare_tf_plan_runs_preflight_with_company_role_arn(self, _cc, _vsb, _vii, tf_run, preflight, _ident):
+        self.p.tf.mkdir(parents=True); (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        tf_run.return_value='{"resource_changes":[]}'
+        self.p.save("plan.json",adie.plan_object(self.CC,adie.inspect(self.root),args()))
+        adie.prepare_tf_plan(self.p,self.CC)
+        preflight.assert_called_once_with(self.CC,"static")
+    def test_preflight_cli_registered(self):
+        self.assertEqual(adie.parser().parse_args(["preflight"]).cmd,"preflight")
+    def test_preflight_cli_refuses_without_company_role_arn(self):
+        self.planned()
+        captured=io.StringIO()
+        with patch.object(adie,"identity",return_value=IDENT), redirect_stdout(captured):
+            rc=adie.main(["--project",str(self.root),"preflight"])
+        self.assertNotEqual(rc,0)
+
+    # --- Deploy collapse: one review/approval covering infra + initial release ----
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"tf_run")
+    def test_prepare_deploy_static_builds_combined_review(self, tf_run, _):
+        self.planned(); adie.prepare_static(self.p,CFG,False)
+        (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
+        tf_run.side_effect=["","","",json.dumps(doc)]
+        review=adie.prepare_deploy(self.p,CFG,"public")["review"]
+        self.assertEqual(review["kind"],"deploy")
+        self.assertEqual(review["changes"],["aws_s3_bucket.site"])
+        self.assertEqual(review["artifact"],"public")
+        self.assertIn("index.html",review["files"])
+        self.assertTrue(self.p.p("infra-review.json").is_file())
+        self.assertFalse(self.p.p("release-review.json").exists())
+    def test_prepare_deploy_refuses_for_infra_only_pattern(self):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="dynamodb"))
+        self.p.save("plan.json",plan)
+        with self.assertRaisesRegex(adie.Refusal,"no release step"):
+            adie.prepare_deploy(self.p,CFG,"public")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"tf_run")
+    def test_prepare_deploy_ecs_validates_digest_shape_no_files(self, tf_run, _):
+        plan=adie.plan_object(CFG,adie.inspect(ROOT/"examples/mern"),args(pattern="ecs"))
+        self.p.save("plan.json",plan)
+        adie.prepare_infra("ecs",self.p,CFG,vpc_id="vpc-1",public_subnet_ids="a",private_subnet_ids="b")
+        (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_ecs_cluster","address":"aws_ecs_cluster.app","change":{"actions":["create"]}}]}
+        tf_run.side_effect=["","","",json.dumps(doc)]
+        review=adie.prepare_deploy(self.p,CFG,"sha256:"+"a"*64)["review"]
+        self.assertEqual(review["artifact"],"sha256:"+"a"*64); self.assertEqual(review["files"],{})
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"tf_run")
+    def test_prepare_deploy_ecs_refuses_mutable_tag(self, tf_run, _):
+        plan=adie.plan_object(CFG,adie.inspect(ROOT/"examples/mern"),args(pattern="ecs"))
+        self.p.save("plan.json",plan)
+        adie.prepare_infra("ecs",self.p,CFG,vpc_id="vpc-1",public_subnet_ids="a",private_subnet_ids="b")
+        (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_ecs_cluster","address":"aws_ecs_cluster.app","change":{"actions":["create"]}}]}
+        tf_run.side_effect=["","","",json.dumps(doc)]
+        with self.assertRaisesRegex(adie.Refusal,"immutable image digest"):
+            adie.prepare_deploy(self.p,CFG,"latest")
+
+    # --- Deploy collapse: approve synthesizes the infra approval immediately ------
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"tf_run")
+    def test_approve_deploy_synthesizes_infra_approval(self, tf_run, _):
+        self.planned(); adie.prepare_static(self.p,CFG,False)
+        (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
+        tf_run.side_effect=["","","",json.dumps(doc)]
+        adie.prepare_deploy(self.p,CFG,"public")
+        with patch.object(sys.stdin,"isatty",return_value=True), patch.object(sys.stdout,"isatty",return_value=True), \
+             patch("builtins.input",return_value="APPROVE DEPLOY 123456789012 "+adie.fingerprint(self.p.get("deploy-review.json"))[:12]):
+            adie.approve(self.p,CFG,"deploy")
+        self.assertTrue(self.p.p("infra-approval.json").is_file())
+        infra_review=self.p.get("infra-review.json")
+        self.assertEqual(self.p.get("infra-approval.json")["review"],adie.fingerprint(infra_review))
+        self.assertFalse(self.p.p("release-approval.json").exists())
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"tf_run")
+    def test_approve_deploy_refuses_if_infra_review_changed(self, tf_run, _):
+        self.planned(); adie.prepare_static(self.p,CFG,False)
+        (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
+        tf_run.side_effect=["","","",json.dumps(doc)]
+        adie.prepare_deploy(self.p,CFG,"public")
+        tampered=self.p.get("infra-review.json"); tampered["cost"]["estimate_usd"]=999
+        self.p.save("infra-review.json",tampered)
+        with patch.object(sys.stdin,"isatty",return_value=True), patch.object(sys.stdout,"isatty",return_value=True), \
+             patch("builtins.input",return_value="APPROVE DEPLOY 123456789012 "+adie.fingerprint(self.p.get("deploy-review.json"))[:12]):
+            with self.assertRaisesRegex(adie.Refusal,"Infra review changed"):
+                adie.approve(self.p,CFG,"deploy")
+
+    # --- Deploy collapse: full round trip, exactly one human challenge ------------
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"aws")
+    @patch.object(adie.urllib.request,"urlopen")
+    def test_deploy_all_full_round_trip_static_one_approval(self, urlopen, aws, tf_run, verify_inv, _):
+        self.planned(); adie.prepare_static(self.p,CFG,False)
+        (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
+        tf_run.side_effect=["","","",json.dumps(doc),json.dumps(doc),"",
+                             json.dumps({"bucket":{"value":"b"},"distribution_id":{"value":"D1111"},"domain":{"value":"test.cloudfront.net"}})]
+        verify_inv.return_value={"bucket":"b","distribution_id":"D1111","domain":"test.cloudfront.net","config":adie.fingerprint(CFG)}
+        def fake_aws(c,*cmd,**kw):
+            if cmd[:2]==("cloudfront","create-invalidation"): return {"Invalidation":{"Id":"INV"}}
+            if cmd[:2]==("s3api","put-object"): return {"VersionId":"v1-"+cmd[cmd.index("--key")+1]}
+            return {}
+        aws.side_effect=fake_aws
+        response=urlopen.return_value.__enter__.return_value
+        response.status=200; response.geturl.return_value="https://test.cloudfront.net/"; response.read.return_value=(self.build/"index.html").read_bytes()
+        adie.prepare_deploy(self.p,CFG,"public")
+        challenge="APPROVE DEPLOY 123456789012 "+adie.fingerprint(self.p.get("deploy-review.json"))[:12]
+        with patch.object(sys.stdin,"isatty",return_value=True), patch.object(sys.stdout,"isatty",return_value=True), \
+             patch("builtins.input",return_value=challenge) as fake_input:
+            adie.approve(self.p,CFG,"deploy")
+            self.assertEqual(fake_input.call_count,1)
+            result=adie.deploy_all(self.p,CFG)
+            self.assertEqual(fake_input.call_count,1,"deploy_all must not prompt for a second human approval")
+        self.assertIn("distribution_id",result["infra"]); self.assertIn("verified",result["release"])
+        self.assertFalse(self.p.p("deploy-approval.json").exists())
+        self.assertFalse(self.p.p("infra-approval.json").exists())
+        self.assertFalse(self.p.p("release-approval.json").exists())
+        self.assertEqual(adie.read_json(self.p.p("state.json"))["stage"],"DEPLOYED_FULL")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    @patch.object(adie,"tf_run")
+    def test_deploy_all_refuses_drifted_artifact_before_provisioning(self, tf_run, verify_inv, _):
+        self.planned(); adie.prepare_static(self.p,CFG,False)
+        (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
+        tf_run.side_effect=["","","",json.dumps(doc)]
+        verify_inv.return_value={"bucket":"b","distribution_id":"D1111","domain":"test.cloudfront.net","config":adie.fingerprint(CFG)}
+        adie.prepare_deploy(self.p,CFG,"public")
+        review=self.p.get("deploy-review.json")
+        self.p.save("deploy-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat(),"nonce":"t"})
+        self.p.save("infra-approval.json",{"review":adie.fingerprint(self.p.get("infra-review.json")),"approved_at":adie.now().isoformat(),"nonce":"t"})
+        (self.build/"index.html").write_text("tampered after approval",encoding="utf-8")
+        with patch.object(adie,"provision",return_value={"config":adie.fingerprint(CFG)}):
+            with self.assertRaisesRegex(adie.Refusal,"Release artifact changed"):
+                adie.deploy_all(self.p,CFG)
+
+    # --- Deploy collapse: CLI registration ------------------------------------
+    def test_prepare_deploy_cli_registered(self):
+        ns=adie.parser().parse_args(["prepare-deploy","--artifact","public"])
+        self.assertEqual(ns.artifact,"public")
+    def test_approve_kind_deploy_registered(self):
+        self.assertEqual(adie.parser().parse_args(["approve","--kind","deploy"]).kind,"deploy")
+    def test_deploy_all_cli_registered(self):
+        self.assertEqual(adie.parser().parse_args(["deploy-all"]).cmd,"deploy-all")
+
+    # --- Company bootstrap: input validators ---------------------------------
+    def test_trusted_principal_arn_list_accepts_role_and_user_arns(self):
+        arns=adie.trusted_principal_arn_list("arn:aws:iam::123456789012:role/Deployers,arn:aws:iam::123456789012:user/alice")
+        self.assertEqual(len(arns),2)
+    def test_trusted_principal_arn_list_rejects_malformed(self):
+        with self.assertRaisesRegex(adie.Refusal,"Invalid trusted principal ARN"):
+            adie.trusted_principal_arn_list("not-an-arn")
+    def test_trusted_principal_arn_list_rejects_too_many(self):
+        arns=",".join(f"arn:aws:iam::123456789012:role/R{i}" for i in range(21))
+        with self.assertRaisesRegex(adie.Refusal,"1-20"):
+            adie.trusted_principal_arn_list(arns)
+    def test_company_bootstrap_pattern_list_rejects_unknown_pattern(self):
+        with self.assertRaisesRegex(adie.Refusal,"already-executable product patterns"):
+            adie.company_bootstrap_pattern_list("static,not-a-real-pattern")
+    def test_company_bootstrap_pattern_list_accepts_known_patterns(self):
+        self.assertEqual(adie.company_bootstrap_pattern_list("static,ecs"),["static","ecs"])
+    def test_company_bootstrap_pattern_list_rejects_self_reference(self):
+        with self.assertRaisesRegex(adie.Refusal,"not company-bootstrap itself"):
+            adie.company_bootstrap_pattern_list("static,company-bootstrap")
+    def test_derive_boundary_actions_unions_selected_patterns_plus_fixed(self):
+        actions=adie.derive_boundary_actions(["dynamodb"])
+        self.assertIn("sts:GetCallerIdentity",actions); self.assertIn("iam:SimulatePrincipalPolicy",actions)
+        for a in adie.PATTERN_REQUIRED_ACTIONS["dynamodb"]: self.assertIn(a,actions)
+        self.assertNotIn("ecs:CreateCluster",actions)
+    def test_derive_boundary_actions_is_sorted_and_deduplicated(self):
+        actions=adie.derive_boundary_actions(["ecs","lambda"])
+        self.assertEqual(actions,sorted(set(actions)))
+
+    # --- Company bootstrap: prepare refuses a cross-account trusted principal -----
+    @patch.object(adie,"identity",return_value=IDENT)
+    def test_prepare_company_bootstrap_refuses_cross_account_principal(self, _):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="company-bootstrap"))
+        self.p.save("plan.json",plan)
+        with self.assertRaisesRegex(adie.Refusal,"project's own account"):
+            adie.prepare_company_bootstrap(self.p,CFG,"arn:aws:iam::999999999999:role/Deployers","dynamodb")
+    @patch.object(adie,"identity",return_value=IDENT)
+    def test_prepare_company_bootstrap_builds_tfvars(self, _):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="company-bootstrap"))
+        self.p.save("plan.json",plan)
+        result=adie.prepare_company_bootstrap(self.p,CFG,"arn:aws:iam::123456789012:role/Deployers","dynamodb,ecs")
+        v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
+        self.assertEqual(v["trusted_principal_arns"],["arn:aws:iam::123456789012:role/Deployers"])
+        self.assertIn("ecs:CreateCluster",v["boundary_actions"]); self.assertIn("dynamodb:CreateTable",v["boundary_actions"])
+        self.assertIn("terraform_directory",result)
+    def test_company_bootstrap_not_reachable_without_explicit_pattern_choice(self):
+        # Sanity: the generic plan/prepare pipeline still gates on EXECUTABLE_PATTERNS
+        # membership and plan.json's own pattern field, exactly like every other pattern -
+        # no special-casing needed for company-bootstrap to be refused when not planned.
+        with self.assertRaises(adie.Refusal):
+            adie.prepare_company_bootstrap(self.p,CFG,"arn:aws:iam::123456789012:role/Deployers","dynamodb")
+
+    # --- Company bootstrap: inventory verification ------------------------------
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_verify_company_bootstrap_inventory_checks_boundary_and_tags(self, aws, _):
+        name="adie-123456789012-company-bootstrap-development"
+        inv={"config":adie.fingerprint(CFG),"role_arn":f"arn:aws:iam::123456789012:role/{name}","boundary_policy_arn":"arn:aws:iam::123456789012:policy/x"}
+        self.p.save("inventory.json",inv)
+        aws.return_value={"Role":{"Arn":inv["role_arn"],"PermissionsBoundary":{"PermissionsBoundaryArn":inv["boundary_policy_arn"]},
+                                   "Tags":[{"Key":"ADIEProject","Value":"demo"},{"Key":"Environment","Value":"development"}]}}
+        result=adie.verify_company_bootstrap_inventory(self.p,CFG)
+        self.assertEqual(result,inv)
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_verify_company_bootstrap_inventory_refuses_missing_boundary(self, aws, _):
+        name="adie-123456789012-company-bootstrap-development"
+        inv={"config":adie.fingerprint(CFG),"role_arn":f"arn:aws:iam::123456789012:role/{name}","boundary_policy_arn":"arn:aws:iam::123456789012:policy/x"}
+        self.p.save("inventory.json",inv)
+        aws.return_value={"Role":{"Arn":inv["role_arn"],"Tags":[{"Key":"ADIEProject","Value":"demo"},{"Key":"Environment","Value":"development"}]}}
+        with self.assertRaisesRegex(adie.Refusal,"permissions boundary"):
+            adie.verify_company_bootstrap_inventory(self.p,CFG)
+
+    # --- Company bootstrap: registry wiring and CLI ------------------------------
+    def test_company_bootstrap_in_executable_patterns(self):
+        self.assertIn("company-bootstrap",adie.EXECUTABLE_PATTERNS)
+    def test_company_bootstrap_plan_pattern_cli_registered(self):
+        self.assertEqual(adie.parser().parse_args(["plan","--pattern","company-bootstrap","--estimate","1",
+                                                     "--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"company-bootstrap")
+    def test_prepare_company_bootstrap_cli_registered(self):
+        ns=adie.parser().parse_args(["prepare-company-bootstrap","--trusted-principal-arns","arn:aws:iam::123456789012:role/Deployers"])
+        self.assertEqual(ns.trusted_principal_arns,"arn:aws:iam::123456789012:role/Deployers")
+        self.assertEqual(set(ns.patterns.split(",")),adie.EXECUTABLE_PATTERNS-{"company-bootstrap"})
 if __name__=="__main__": unittest.main()

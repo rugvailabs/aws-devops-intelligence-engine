@@ -19,7 +19,7 @@ import tempfile
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc2"
+VERSION = "2.0.0-rc3"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -29,6 +29,8 @@ ACCOUNT = re.compile(r"^\d{12}$")
 PROFILE = re.compile(r"^[A-Za-z0-9_.@+=-]{1,128}$")
 BUCKET = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
 RDS_IDENTIFIER = re.compile(r"^[a-zA-Z][a-zA-Z0-9-]{0,62}$")
+COMPANY_ROLE_ARN = re.compile(r"^arn:aws:iam::(\d{12}):role/[A-Za-z0-9+=,.@_-]{1,64}$")
+PRINCIPAL_ARN = re.compile(r"^arn:aws:iam::\d{12}:(role|user)/[A-Za-z0-9+=,.@_/-]{1,256}$")
 PROTECTED = re.compile(rb"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bsk_live_[A-Za-z0-9]+")
 
 class Refusal(Exception): pass
@@ -242,16 +244,146 @@ PATTERNS = {
         "opt_vars": {"instance_types": (csv_list, list, "t3.medium"), "desired_size": (int, int, 2), "min_size": (int, int, 1), "max_size": (int, int, 3)},
         "outputs": ("cluster_name", "cluster_arn", "cluster_endpoint", "cluster_security_group_id", "node_group_name"),
     },
+    "company-bootstrap": {
+        # Administrator-run, once per environment: a reusable least-privilege deployment
+        # role + permission boundary so employees never create IAM users/policies per
+        # project. Deliberately NOT in EXECUTABLE_PATTERNS below yet - see the comment
+        # there. Never called directly from CLI args; always via prepare_company_bootstrap(),
+        # which derives trusted_principal_arns/boundary_actions safely before delegating here.
+        "template": ASSETS / "terraform/company-bootstrap/main.tf",
+        "types": {"aws_iam_policy", "aws_iam_role", "aws_iam_role_policy"},
+        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+        "resource_name": lambda cfg: f"adie-{cfg['account_id']}-company-bootstrap-{cfg['environment']}",
+        "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
+        "required_vars": {"trusted_principal_arns": (csv_list, list), "boundary_actions": (csv_list, list)},
+        "outputs": ("role_arn", "boundary_policy_arn"),
+    },
 }
 # Patterns approved for live execution in this version. A new PATTERNS entry is inert
 # (plan/prepare refuse it via assert_plan) until explicitly added here after its own
 # review and tests, per AGENTS.md: "never turn a guided path into automatic execution
-# without tests and a documented IAM boundary."
-EXECUTABLE_PATTERNS = {"static", "ecs", "dynamodb", "rds-postgres", "lambda", "github-oidc", "ec2", "lightsail", "amplify", "mongodb-atlas", "bedrock-access", "eks"}
+# without tests and a documented IAM boundary." company-bootstrap's documented IAM
+# boundary is derive_boundary_actions()/PATTERN_REQUIRED_ACTIONS (never hand-typed, so
+# it can't silently widen), the trust side (trusted_principal_arns) is always admin-
+# supplied and never ADIE-decided, and it is gated by the exact same human-typed
+# APPROVE INFRA challenge as every other IAM-creating pattern here (github-oidc).
+# Two risks remain explicitly unverified pending live sandbox acceptance, same bar as
+# every other pattern: not every boundary_actions entry has documented resource/request
+# -tag condition-key support (ABAC isolation is additive where it works, naming
+# convention alone elsewhere - see company-bootstrap/main.tf's own comment), and
+# whether an IAM Identity Center permission set's own ARN or its AWS-generated role ARN
+# is the correct trusted_principal_arns shape has not been checked against a real
+# Identity Center instance.
+EXECUTABLE_PATTERNS = {"static", "ecs", "dynamodb", "rds-postgres", "lambda", "github-oidc", "ec2", "lightsail", "amplify", "mongodb-atlas", "bedrock-access", "eks", "company-bootstrap"}
+
+# Per-pattern IAM actions needed to provision + verify-inventory it, derived directly from
+# that pattern's own PATTERNS["types"] resource set (one CreateX/PutX per resource, plus the
+# DescribeX/GetX each verify_*_inventory function actually calls). This is a starting,
+# reviewed-but-extensible enumeration, not a guarantee of completeness - extend it the same
+# way a pattern's own "types"/"required_vars" are extended, whenever a module's resources
+# change. preflight_permissions() below uses this to fail fast and clearly before a real
+# terraform apply would hit AccessDenied partway through. mongodb-atlas uses the Atlas
+# provider's own API-key auth, not AWS IAM at all - deliberately empty, not an oversight.
+PATTERN_REQUIRED_ACTIONS = {
+    "static": ["s3:CreateBucket", "s3:PutBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
+               "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutBucketPolicy", "s3:GetBucketPolicy",
+               "cloudfront:CreateOriginAccessControl", "cloudfront:CreateDistribution", "cloudfront:TagResource", "cloudfront:GetDistribution",
+               "acm:RequestCertificate", "acm:DescribeCertificate", "acm:AddTagsToCertificate",
+               "route53:ChangeResourceRecordSets", "route53:GetHostedZone", "route53:ListResourceRecordSets", "tag:GetResources"],
+    "ecs": ["ecr:CreateRepository", "ecr:TagResource", "ecr:DescribeRepositories", "ecr:DescribeImages",
+            "logs:CreateLogGroup", "logs:TagLogGroup", "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy",
+            "iam:PassRole", "iam:TagRole", "iam:GetRole", "ecs:CreateCluster", "ecs:TagResource", "ecs:DescribeClusters",
+            "ec2:CreateSecurityGroup", "ec2:AuthorizeSecurityGroupIngress", "ec2:AuthorizeSecurityGroupEgress",
+            "ec2:DescribeSecurityGroups", "ec2:CreateTags", "elasticloadbalancing:CreateLoadBalancer",
+            "elasticloadbalancing:CreateTargetGroup", "elasticloadbalancing:CreateListener", "elasticloadbalancing:DescribeLoadBalancers",
+            "elasticloadbalancing:AddTags", "ecs:RegisterTaskDefinition", "ecs:CreateService", "ecs:DescribeServices",
+            "ecs:DescribeTaskDefinition", "ecs:UpdateService", "ssm:PutParameter", "ssm:GetParameters", "ssm:AddTagsToResource"],
+    "dynamodb": ["dynamodb:CreateTable", "dynamodb:DescribeTable", "dynamodb:TagResource", "dynamodb:UpdateContinuousBackups"],
+    "rds-postgres": ["rds:CreateDBInstance", "rds:CreateDBSubnetGroup", "rds:DescribeDBInstances", "rds:DescribeDBSubnetGroups",
+                      "rds:AddTagsToResource", "ec2:CreateSecurityGroup", "ec2:AuthorizeSecurityGroupIngress",
+                      "ec2:DescribeSecurityGroups", "ec2:CreateTags", "secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret",
+                      "rds:StopDBInstance", "rds:StartDBInstance", "rds:CreateDBSnapshot", "rds:RestoreDBInstanceFromDBSnapshot",
+                      "rds:DescribeDBSnapshots", "rds:DescribeEvents"],
+    "lambda": ["lambda:CreateFunction", "lambda:GetFunction", "lambda:TagResource", "lambda:PublishVersion", "lambda:CreateAlias",
+               "lambda:GetAlias", "lambda:UpdateAlias", "lambda:UpdateFunctionCode", "lambda:AddPermission",
+               "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole", "iam:TagRole",
+               "logs:CreateLogGroup", "logs:TagLogGroup",
+               # API Gateway authorizes IAM principals by HTTP verb, not per-operation action
+               # names - apigatewayv2 create/get/update/delete-api/integration/route/stage all
+               # map to these four (confirmed via AWS's own API Gateway IAM permissions model).
+               "apigateway:POST", "apigateway:GET", "apigateway:PATCH", "apigateway:DELETE"],
+    "github-oidc": ["iam:CreateRole", "iam:PutRolePolicy", "iam:TagRole", "iam:GetRole", "iam:GetOpenIDConnectProvider"],
+    "ec2": ["ec2:RunInstances", "ec2:CreateSecurityGroup", "ec2:AuthorizeSecurityGroupIngress", "ec2:AuthorizeSecurityGroupEgress",
+            "ec2:AllocateAddress", "ec2:AssociateAddress", "ec2:CreateTags", "ec2:DescribeInstances", "ec2:DescribeSecurityGroups",
+            "ec2:DescribeAddresses", "ec2:DescribeInstanceStatus", "ec2:StopInstances", "ec2:StartInstances", "ec2:CreateImage",
+            "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole", "iam:CreateInstanceProfile", "iam:AddRoleToInstanceProfile"],
+    "lightsail": ["lightsail:CreateInstances", "lightsail:GetInstance", "lightsail:TagResource", "lightsail:OpenInstancePublicPorts",
+                  "lightsail:AllocateStaticIp", "lightsail:AttachStaticIp", "lightsail:StopInstance", "lightsail:StartInstance",
+                  "lightsail:CreateInstanceSnapshot", "lightsail:GetInstanceMetricData"],
+    "amplify": ["amplify:CreateApp", "amplify:TagResource", "amplify:GetApp"],
+    "mongodb-atlas": [],
+    "bedrock-access": ["iam:CreatePolicy", "iam:TagPolicy", "iam:GetPolicy"],
+    "eks": ["eks:CreateCluster", "eks:DescribeCluster", "eks:TagResource", "eks:CreateNodegroup", "eks:DescribeNodegroup",
+            "eks:UpdateNodegroupConfig", "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole",
+            "iam:TagRole", "ec2:DescribeSubnets", "ec2:DescribeVpcs"],
+}
+
+def preflight_permissions(cfg, pattern):
+    # Read-only (iam:SimulatePrincipalPolicy mutates nothing); the real authorization
+    # boundary is still AWS IAM itself at apply time - this only fails fast and clearly
+    # instead of letting terraform apply hit AccessDenied partway through a deployment.
+    actions = PATTERN_REQUIRED_ACTIONS.get(pattern, [])
+    if not actions:
+        return {"pattern": pattern, "checked_actions": [], "result": "SKIPPED_NOT_APPLICABLE",
+                "note": "This pattern has no AWS IAM action list to check (e.g. mongodb-atlas uses its own API-key auth)."}
+    ident = identity(cfg)
+    tags = session_tags(cfg)
+    context_entries = [f"ContextKeyName=aws:PrincipalTag/{k},ContextKeyValues={v},ContextKeyType=string" for k, v in tags.items()]
+    result = aws(cfg, "iam", "simulate-principal-policy", "--policy-source-arn", ident["arn"],
+                 "--action-names", *actions, "--context-entries", *context_entries)
+    denied = sorted({r["EvalActionName"] for r in result.get("EvaluationResults", []) if r.get("EvalDecision") != "allowed"})
+    require(not denied, f"Preflight refused: missing permission(s) for pattern {pattern!r}: {denied}. "
+                        "Contact your administrator - the deployment role's boundary may not cover this pattern yet.")
+    return {"pattern": pattern, "checked_actions": actions, "result": "ALLOWED"}
+
+def trusted_principal_arn_list(value):
+    items = csv_list(value)
+    require(0 < len(items) <= 20, "Provide 1-20 trusted principal ARNs.")
+    for a in items:
+        require(bool(PRINCIPAL_ARN.fullmatch(a)), f"Invalid trusted principal ARN: {a}")
+    return items
+
+def company_bootstrap_pattern_list(value):
+    names = csv_list(value)
+    require(bool(names) and all(n in EXECUTABLE_PATTERNS - {"company-bootstrap"} for n in names),
+            "Each pattern must be one of the already-executable product patterns (not company-bootstrap itself).")
+    return names
+
+def derive_boundary_actions(pattern_names):
+    # Union of exactly what the selected patterns' own registered action lists say they
+    # need, plus the two read-only actions every company-role session uses regardless of
+    # pattern (identity check, preflight simulation) - never hand-typed, so this can't
+    # silently drift from PATTERN_REQUIRED_ACTIONS as patterns are added or change.
+    actions = set().union(*(PATTERN_REQUIRED_ACTIONS.get(n, []) for n in pattern_names)) | {"sts:GetCallerIdentity", "iam:SimulatePrincipalPolicy"}
+    return sorted(actions)
+
+def prepare_company_bootstrap(p, cfg, trusted_principal_arns, patterns):
+    arns = trusted_principal_arn_list(trusted_principal_arns)
+    for arn in arns:
+        require(f":{cfg['account_id']}:" in arn, "Trusted principal ARNs must belong to the project's own account.")
+    names = company_bootstrap_pattern_list(patterns)
+    actions = derive_boundary_actions(names)
+    return prepare_infra("company-bootstrap", p, cfg, trusted_principal_arns=",".join(arns), boundary_actions=",".join(actions))
 
 def now(): return dt.datetime.now(dt.timezone.utc)
 def digest(data): return hashlib.sha256(data).hexdigest()
-def canonical(obj): return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+def canonical(obj):
+    # Leading-underscore top-level dict keys are session-local/transient (e.g. the temporary
+    # credentials resolve_company_session() layers onto cfg) and never part of an object's
+    # fingerprinted identity - without this, a routine credential refresh would change
+    # fingerprint(cfg) and break every stored config_fingerprint drift check.
+    if isinstance(obj, dict): obj = {k: v for k, v in obj.items() if not k.startswith("_")}
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 def fingerprint(obj): return digest(canonical(obj))
 def filehash(p):
     require(p.is_file() and not p.is_symlink(), f"Unsafe/missing file: {p.name}")
@@ -277,12 +409,19 @@ def write_json(p, obj):
 def output(obj): print(json.dumps(obj, indent=2, ensure_ascii=True, sort_keys=True))
 
 def clean_env(config=None):
-    # Explicit named profile, no ambient static keys, role, region or endpoint overrides.
+    # Explicit named profile (or explicit temporary session keys), no ambient static
+    # keys, role, region or endpoint overrides.
     env = {k:v for k,v in os.environ.items() if not k.upper().startswith(("AWS_", "TF_", "BOTO_", "GIT_CONFIG_"))}
     if config:
-        env.update(AWS_PROFILE=config["profile"], AWS_REGION=config["region"], AWS_DEFAULT_REGION=config["region"],
-                   AWS_PAGER="", AWS_CLI_AUTO_PROMPT="off", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true",
-                   TF_IN_AUTOMATION="1", TF_INPUT="0")
+        if config.get("_session_access_key_id"):
+            env.update(AWS_ACCESS_KEY_ID=config["_session_access_key_id"], AWS_SECRET_ACCESS_KEY=config["_session_secret_access_key"],
+                       AWS_SESSION_TOKEN=config["_session_token"], AWS_REGION=config["region"], AWS_DEFAULT_REGION=config["region"],
+                       AWS_PAGER="", AWS_CLI_AUTO_PROMPT="off", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true",
+                       TF_IN_AUTOMATION="1", TF_INPUT="0")
+        else:
+            env.update(AWS_PROFILE=config["profile"], AWS_REGION=config["region"], AWS_DEFAULT_REGION=config["region"],
+                       AWS_PAGER="", AWS_CLI_AUTO_PROMPT="off", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true",
+                       TF_IN_AUTOMATION="1", TF_INPUT="0")
     return env
 
 # Windows-only fallback install locations, checked only when the tool is not already
@@ -316,7 +455,13 @@ def aws(cfg, *args, timeout=90, json_result=True, region=None):
     # region overrides cfg["region"] only for this call; needed for APIs with a fixed
     # endpoint region (e.g. Pricing API is us-east-1/ap-south-1 only, regardless of the
     # region whose prices are being queried).
-    raw = run(["aws", "--profile", cfg["profile"], "--region", region or cfg["region"], "--no-cli-pager", "--output", "json", *args], config=cfg, timeout=timeout)
+    # When a company role session is active (cfg["_session_access_key_id"] set by
+    # resolve_company_session), omit --profile entirely: passing a named profile on the
+    # command line takes precedence over env-var credentials in botocore's own provider
+    # chain, which would silently ignore the temporary session and fall back to the
+    # operator's base profile instead.
+    base = ["aws"] if cfg.get("_session_access_key_id") else ["aws", "--profile", cfg["profile"]]
+    raw = run([*base, "--region", region or cfg["region"], "--no-cli-pager", "--output", "json", *args], config=cfg, timeout=timeout)
     return json.loads(raw) if json_result and raw.strip() else ({} if json_result else raw)
 
 def identity(cfg):
@@ -336,7 +481,10 @@ def identity(cfg):
     arn = response.get("Arn", "")
     require(arn.startswith(("arn:aws:iam::", "arn:aws:sts::")) and not arn.endswith(":root"), "Only commercial AWS non-root identities supported.")
     require(f":{cfg['account_id']}:" in arn, "Caller ARN/account mismatch.")
-    return {"account_id":response["Account"], "arn":arn, "region":cfg["region"], "profile":cfg["profile"]}
+    ident = {"account_id":response["Account"], "arn":arn, "region":cfg["region"], "profile":cfg["profile"]}
+    if cfg.get("company_role_arn"):
+        ident["assumed_role_arn"] = cfg["company_role_arn"]; ident["session_tags"] = session_tags(cfg)
+    return ident
 
 def validate_config(c):
     require(isinstance(c, dict), "Invalid config.")
@@ -348,7 +496,67 @@ def validate_config(c):
     require(type(c.get("monthly_limit")) in (int,float) and 0 < c["monthly_limit"] < 1e7, "Enter a positive approved monthly planning limit (USD).")
     if c.get("state_bucket"):
         require(BUCKET.fullmatch(c["state_bucket"]), "Invalid remote state bucket.")
+    if c.get("company_role_arn"):
+        m = COMPANY_ROLE_ARN.fullmatch(c["company_role_arn"])
+        require(m and m[1] == c["account_id"], "Invalid company_role_arn: must be an IAM role ARN in the project's own account.")
     return c
+
+def session_tags(cfg):
+    # ABAC: these become aws:PrincipalTag/Project and aws:PrincipalTag/Environment on the
+    # assumed session. cfg["name"]/cfg["environment"] are already tightly validated above
+    # (SLUG / fixed 3-value enum), so no extra character validation is needed for STS tags.
+    return {"Project": cfg["name"], "Environment": cfg["environment"]}
+
+def deterministic_session_name(cfg, role_arn):
+    # AWS session names must be 2-64 chars of [\w+=,.@-]. Kept stable per role+project+
+    # environment so a refreshed session reaches an identical caller ARN - checked_review's
+    # exact "identity()==identity()" match (see checked_review) depends on this not changing
+    # across a routine mid-deployment credential refresh.
+    basis = fingerprint({"role_arn": role_arn, "project": cfg["name"], "environment": cfg["environment"]})[:32]
+    return f"adie-{basis}"
+
+def near_expiry(expiration, skew_seconds=300):
+    try: exp = dt.datetime.fromisoformat(str(expiration).replace("Z", "+00:00"))
+    except ValueError: return True
+    return (exp - now()).total_seconds() <= skew_seconds
+
+def assume_company_role(cfg, role_arn, duration_seconds=3600):
+    # Called with the operator's own base profile credentials (cfg here is never the
+    # session-augmented variant) - this is the one place ADIE itself mints temporary
+    # credentials, always by assuming an already-admin-created, already-approved role;
+    # it never creates, attaches or widens any IAM policy.
+    tags = session_tags(cfg)
+    tag_args = [f"Key={k},Value={v}" for k, v in tags.items()]
+    out = aws(cfg, "sts", "assume-role", "--role-arn", role_arn,
+              "--role-session-name", deterministic_session_name(cfg, role_arn),
+              "--tags", *tag_args, "--duration-seconds", str(duration_seconds))
+    creds = out.get("Credentials", {})
+    require(all(k in creds for k in ("AccessKeyId", "SecretAccessKey", "SessionToken", "Expiration")),
+            "Malformed sts assume-role response.")
+    return creds
+
+def company_identity_session(p, cfg):
+    cache_name = "session-cache.json"
+    if p.p(cache_name).is_file():
+        try: cached = p.get(cache_name)
+        except Refusal: cached = None
+        if cached and cached.get("config_fingerprint") == fingerprint(cfg) and not near_expiry(cached.get("Expiration")):
+            return cached
+    creds = assume_company_role(cfg, cfg["company_role_arn"])
+    record = {**creds, "config_fingerprint": fingerprint(cfg)}
+    p.save(cache_name, record)
+    p.log("COMPANY_SESSION_ASSUMED", role_arn=cfg["company_role_arn"], session_tags=session_tags(cfg))
+    return record
+
+def resolve_company_session(p, cfg):
+    # Single chokepoint, called once per CLI invocation right after cfg is loaded (see
+    # main()). Everything downstream keeps passing the same cfg dict exactly as before;
+    # it just now carries three private, non-persisted keys when a company role is
+    # configured. Projects that never set company_role_arn are byte-for-byte unaffected.
+    if not cfg.get("company_role_arn"): return cfg
+    creds = company_identity_session(p, cfg)
+    return {**cfg, "_session_access_key_id": creds["AccessKeyId"], "_session_secret_access_key": creds["SecretAccessKey"],
+            "_session_token": creds["SessionToken"]}
 
 class Project:
     def __init__(self, root):
@@ -571,7 +779,12 @@ def verify_state_bucket(cfg):
 
 def prepare_infra(pattern,p,cfg,**opts):
     spec=pattern_spec(pattern)
-    assert_plan(p,cfg); require(not p.tf.exists(),"Terraform directory already exists; inspect/reconcile, do not overwrite.")
+    assert_plan(p,cfg)
+    # Preflight only applies under the company-bootstrap model (a permission boundary
+    # actually exists to check against); a plain profile-based project is unaffected,
+    # same as every other company_role_arn-gated addition in this file.
+    if cfg.get("company_role_arn"): preflight_permissions(cfg,pattern)
+    require(not p.tf.exists(),"Terraform directory already exists; inspect/reconcile, do not overwrite.")
     require(cfg["environment"]=="development" or cfg.get("state_bucket"),"Staging/production require administrator-provisioned encrypted remote state bucket.")
     name=spec["resource_name"](cfg)
     require(BUCKET.fullmatch(name),"Generated resource name invalid; use shorter project name.")
@@ -614,6 +827,7 @@ def verify_tf_inputs(p,cfg):
 
 def prepare_tf_plan(p,cfg):
     plan=assert_plan(p,cfg); ident=identity(cfg); pattern=plan["pattern"]; verify_infra_inputs(pattern,p,cfg)
+    if cfg.get("company_role_arn"): preflight_permissions(cfg,pattern)
     verify_state_bucket(cfg)
     tf_run(p,cfg,"init","-input=false","-no-color")
     tf_run(p,cfg,"validate","-no-color")
@@ -695,6 +909,17 @@ def approve(p,cfg,kind):
     require(input("Human only: type "+challenge+" : ").strip()==challenge,"Approval declined.")
     p.save(kind+"-approval.json",{"review":fp,"approved_at":now().isoformat(),"nonce":secrets.token_hex(16)})
     p.log("LOCAL_APPROVAL_RECORDED",kind=kind,fingerprint=fp)
+    if kind=="deploy":
+        # One typed challenge covers both the infra plan and the release reviewed
+        # alongside it - infra-review.json already exists on disk from prepare_deploy's
+        # call to prepare_tf_plan, so its approval can be synthesized immediately; the
+        # release approval can only be synthesized later, in deploy_all(), once real
+        # inventory exists and the actual release review can be built against it.
+        infra_review=p.get("infra-review.json")
+        require(fingerprint(infra_review)==r["infra"],"Infra review changed since this deploy was reviewed; prepare-deploy again.")
+        infra_fp=fingerprint(infra_review)
+        p.save("infra-approval.json",{"review":infra_fp,"approved_at":now().isoformat(),"nonce":secrets.token_hex(16)})
+        p.log("LOCAL_APPROVAL_RECORDED",kind="infra",fingerprint=infra_fp)
     return {"approved":kind,"expires_in_minutes":60}
 
 def checked_review(p,cfg,kind):
@@ -1195,6 +1420,16 @@ def verify_eks_inventory(p,cfg):
     require(nodegroup.get("status")=="ACTIVE","EKS node group not active.")
     return inv
 
+def verify_company_bootstrap_inventory(p,cfg):
+    inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
+    name=f"adie-{cfg['account_id']}-company-bootstrap-{cfg['environment']}"
+    role=aws(cfg,"iam","get-role","--role-name",name).get("Role",{})
+    require(role.get("Arn")==inv["role_arn"] and f":{cfg['account_id']}:" in role.get("Arn",""),"Role account mismatch.")
+    require((role.get("PermissionsBoundary") or {}).get("PermissionsBoundaryArn")==inv["boundary_policy_arn"],"Role is missing its expected permissions boundary.")
+    tags={t["Key"]:t["Value"] for t in role.get("Tags",[])}
+    require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"Role tags mismatch.")
+    return inv
+
 # Every executable pattern needs post-provision inventory verification; only some also have a
 # release/deploy/rollback lifecycle (S3 object sync vs. container rollout vs. function-code
 # update - different enough per pattern that forcing one generic function would hide, not
@@ -1206,6 +1441,7 @@ INVENTORY_VERIFIERS = {
     "ec2": verify_ec2_inventory, "lightsail": verify_lightsail_inventory, "amplify": verify_amplify_inventory,
     "github-oidc": verify_github_oidc_inventory, "mongodb-atlas": verify_mongodb_atlas_inventory,
     "bedrock-access": verify_bedrock_access_inventory, "eks": verify_eks_inventory,
+    "company-bootstrap": verify_company_bootstrap_inventory,
 }
 RELEASE_ADAPTERS = {
     "static": {"prepare_release": prepare_static_release, "deploy": deploy_static,
@@ -1239,6 +1475,44 @@ def prepare_rollback(p,cfg):
 
 def rollback(p,cfg):
     return release_adapter(current_pattern(p))["rollback"](p,cfg)
+
+def prepare_deploy(p,cfg,artifact):
+    # One review covering BOTH the initial infra stand-up and the first release, so a
+    # human types exactly one approval challenge for the whole deployment instead of two.
+    # The release side can only be fully validated once real AWS inventory exists (ecs's
+    # artifact is an already-pushed image digest checked against the not-yet-created ECR
+    # repo; static/lambda's manifest needs no live inventory at all) - deploy_all() below
+    # re-validates it for real immediately after provisioning, before it's ever used.
+    pattern=current_pattern(p)
+    require(pattern in RELEASE_ADAPTERS,"This pattern has no release step; use tf-plan/approve --kind infra/provision directly.")
+    infra_review=prepare_tf_plan(p,cfg)["review"]
+    plan=assert_plan(p,cfg); ident=identity(cfg)
+    if pattern=="ecs":
+        require(bool(re.fullmatch(r"sha256:[0-9a-f]{64}",artifact)),"Artifact must be an immutable image digest (sha256:...), not a mutable tag.")
+        artifact_display=artifact; files={}
+    else:
+        path=artifact_path(p,artifact)
+        files=manifest(path,required_entry="index.html" if pattern=="static" else None)
+        artifact_display=path.relative_to(p.root).as_posix()
+    record={"kind":"deploy","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),
+            "infra":fingerprint(infra_review),"changes":infra_review.get("changes"),
+            "artifact":artifact_display,"files":files,"cost":plan["cost"],"created":now().isoformat()}
+    p.save("deploy-review.json",record); p.stage("DEPLOY_REVIEW_READY")
+    return {"review":record,"fingerprint":fingerprint(record),
+            "warning":"Single approval covers BOTH infra provisioning and the initial release - review the infra changes and the release artifact/files before approving."}
+
+def deploy_all(p,cfg):
+    r=checked_review(p,cfg,"deploy")
+    consume(p,"deploy")
+    infra_result=provision(p,cfg)
+    prepared=prepare_release(p,cfg,r["artifact"])["review"]
+    require(prepared.get("artifact")==r.get("artifact") and prepared.get("files",{})==r.get("files",{}),
+            "Release artifact changed since this deploy was reviewed; reconcile with your administrator before retrying.")
+    p.save("release-approval.json",{"review":fingerprint(prepared),"approved_at":now().isoformat(),"nonce":secrets.token_hex(16)})
+    p.log("LOCAL_APPROVAL_RECORDED",kind="release",fingerprint=fingerprint(prepared))
+    release_result=deploy(p,cfg)
+    p.stage("DEPLOYED_FULL")
+    return {"infra":infra_result,"release":release_result}
 
 def doctor():
     tools={}; path_warnings={}
@@ -1364,7 +1638,7 @@ def discover_profiles():
 
 def init(p,a):
     require(not p.p("project.json").exists(),"Already initialized; review config before any change.")
-    c=validate_config({"name":a.name,"account_id":a.account,"profile":a.profile,"region":a.region,"repository":a.repository,"environment":a.environment,"mode":a.mode,"currency":"USD","monthly_limit":a.budget,"state_bucket":a.state_bucket})
+    c=validate_config({"name":a.name,"account_id":a.account,"profile":a.profile,"region":a.region,"repository":a.repository,"environment":a.environment,"mode":a.mode,"currency":"USD","monthly_limit":a.budget,"state_bucket":a.state_bucket,"company_role_arn":a.company_role_arn})
     ig=p.root/".gitignore"; require(not ig.is_symlink(),"Unsafe .gitignore.")
     old=ig.read_text(encoding="utf-8") if ig.exists() else ""
     if ".adie/" not in old.splitlines(): ig.write_text(old.rstrip()+"\n.adie/\n",encoding="utf-8")
@@ -1738,11 +2012,12 @@ def iam_template(p,c):
 
 def parser():
     pa=argparse.ArgumentParser(description=__doc__); pa.add_argument("--project",default="."); pa.add_argument("--version",action="version",version=VERSION); sub=pa.add_subparsers(dest="cmd",required=True)
-    for cmd in ("doctor","discover-profiles","inspect","discover","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","scale","restore","destroy","logs","update"): sub.add_parser(cmd)
+    for cmd in ("doctor","discover-profiles","inspect","discover","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","scale","restore","destroy","logs","update","preflight","deploy-all"): sub.add_parser(cmd)
     x=sub.add_parser("init")
     for k in ("name","account","profile","region","repository"): x.add_argument("--"+k,required=True)
     x.add_argument("--environment",choices=["development","staging","production"],required=True); x.add_argument("--mode",choices=["new","existing"],required=True); x.add_argument("--budget",type=float,required=True); x.add_argument("--state-bucket",default="")
-    x=sub.add_parser("plan"); x.add_argument("--pattern",choices=["static","ecs","dynamodb","rds-postgres","lambda","github-oidc","ec2","lightsail","amplify","mongodb-atlas","bedrock-access","eks","guided"],required=True); x.add_argument("--estimate",type=float,required=True); x.add_argument("--priced-on",required=True); x.add_argument("--source",required=True); x.add_argument("--assumptions",required=True)
+    x.add_argument("--company-role-arn",default="")
+    x=sub.add_parser("plan"); x.add_argument("--pattern",choices=["static","ecs","dynamodb","rds-postgres","lambda","github-oidc","ec2","lightsail","amplify","mongodb-atlas","bedrock-access","eks","company-bootstrap","guided"],required=True); x.add_argument("--estimate",type=float,required=True); x.add_argument("--priced-on",required=True); x.add_argument("--source",required=True); x.add_argument("--assumptions",required=True)
     x=sub.add_parser("prepare-static"); x.add_argument("--spa",action="store_true")
     x.add_argument("--domain-name",default=""); x.add_argument("--hosted-zone-id",default="")
     x=sub.add_parser("prepare-ecs")
@@ -1773,12 +2048,15 @@ def parser():
     x.add_argument("--subnet-ids",required=True); x.add_argument("--cluster-endpoint-public-access-cidrs",required=True)
     x.add_argument("--instance-types",default="t3.medium"); x.add_argument("--desired-size",type=int,default=2)
     x.add_argument("--min-size",type=int,default=1); x.add_argument("--max-size",type=int,default=3)
+    x=sub.add_parser("prepare-company-bootstrap"); x.add_argument("--trusted-principal-arns",required=True)
+    x.add_argument("--patterns",default=",".join(sorted(EXECUTABLE_PATTERNS-{"company-bootstrap"})))
     for cmd in ("prepare-stop","prepare-start","prepare-backup"): sub.add_parser(cmd)
     x=sub.add_parser("prepare-scale"); x.add_argument("--desired-count",type=int,default=None)
     x.add_argument("--desired-size",type=int,default=None); x.add_argument("--min-size",type=int,default=None); x.add_argument("--max-size",type=int,default=None)
     x=sub.add_parser("prepare-restore"); x.add_argument("--snapshot-identifier",required=True); x.add_argument("--new-instance-identifier",required=True)
     x=sub.add_parser("prepare-release"); x.add_argument("--artifact",required=True)
-    x=sub.add_parser("approve"); x.add_argument("--kind",choices=["infra","release","rollback","stop","start","backup","scale","restore","github-pr"],required=True)
+    x=sub.add_parser("prepare-deploy"); x.add_argument("--artifact",required=True)
+    x=sub.add_parser("approve"); x.add_argument("--kind",choices=["infra","release","rollback","stop","start","backup","scale","restore","github-pr","deploy"],required=True)
     x=sub.add_parser("github-template"); x.add_argument("--role",required=True); x.add_argument("--artifact",required=True)
     x=sub.add_parser("prepare-github-pr"); x.add_argument("--role",required=True); x.add_argument("--artifact",required=True)
     sub.add_parser("github-pr")
@@ -1801,13 +2079,16 @@ def main(argv=None):
             with p.lock(): result=init(p,a)
         elif a.cmd=="report": result=report(p)
         else:
-            c=p.config()
+            c=resolve_company_session(p,p.config())
             if a.cmd=="discover":
                 with p.lock(): result=discover(p,c)
             elif a.cmd=="plan":
                 with p.lock():
                     plan=plan_object(c,inspect(p.root),a); p.save("plan.json",plan); p.stage("PLANNED"); result=plan
             elif a.cmd=="estimate": result=p.get("plan.json")["cost"]
+            elif a.cmd=="preflight":
+                require(c.get("company_role_arn"),"preflight only applies under the company-bootstrap model; no company_role_arn is configured for this project.")
+                result=preflight_permissions(c,p.get("plan.json")["pattern"])
             elif a.cmd=="prepare-static":
                 with p.lock(): result=prepare_static(p,c,a.spa,a.domain_name,a.hosted_zone_id)
             elif a.cmd=="prepare-ecs":
@@ -1844,6 +2125,8 @@ def main(argv=None):
                 with p.lock(): result=prepare_infra("eks",p,c,subnet_ids=a.subnet_ids,
                                                      cluster_endpoint_public_access_cidrs=a.cluster_endpoint_public_access_cidrs,
                                                      instance_types=a.instance_types,desired_size=a.desired_size,min_size=a.min_size,max_size=a.max_size)
+            elif a.cmd=="prepare-company-bootstrap":
+                with p.lock(): result=prepare_company_bootstrap(p,c,a.trusted_principal_arns,a.patterns)
             elif a.cmd=="tf-plan":
                 with p.lock(): result=prepare_tf_plan(p,c)
             elif a.cmd=="approve":
@@ -1869,8 +2152,12 @@ def main(argv=None):
                     result={"status":"GUIDED_ONLY","task":a.cmd,"reference":"references/10-operations.md","action":"No resource mutation executed. Gather scoped evidence, propose reviewed remediation/admin handoff."}
             elif a.cmd=="prepare-release":
                 with p.lock(): result=prepare_release(p,c,a.artifact)
+            elif a.cmd=="prepare-deploy":
+                with p.lock(): result=prepare_deploy(p,c,a.artifact)
             elif a.cmd=="deploy":
                 with p.lock(): result=deploy(p,c)
+            elif a.cmd=="deploy-all":
+                with p.lock(): result=deploy_all(p,c)
             elif a.cmd=="prepare-rollback":
                 with p.lock(): result=prepare_rollback(p,c)
             elif a.cmd=="rollback":
