@@ -20,7 +20,7 @@ import tempfile
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc3"
+VERSION = "2.0.0-rc4"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
