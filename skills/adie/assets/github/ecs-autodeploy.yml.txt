@@ -2,6 +2,8 @@
 # Requires a live, unexpired `authorize-deployment` authorization for this repository/branch/
 # pattern (ADIE checks this before ever rendering this file) and GitHub branch protection on
 # @BRANCH@ (also checked before rendering) - both are hard prerequisites, not suggestions.
+# This workflow builds the image from the repo's Dockerfile, pushes it to ECR keyed by commit
+# SHA, blocks on CRITICAL/HIGH ECR scan findings, then deploys the resulting digest.
 # UNLIKE static/lambda's auto-deploy build job, this one DOES need AWS credentials (to push
 # the built image to this project's own ECR repository) - it is not equivalent to an
 # unprivileged build job, and the same @ROLE@ needs ECR push actions in addition to the
@@ -9,7 +11,7 @@
 # one here CAN reach ECR push (never ECS/IAM) with this scoping.
 # Role must be scoped to no more than: ecr:GetAuthorizationToken, ecr:BatchCheckLayerAvailability,
 # ecr:InitiateLayerUpload, ecr:UploadLayerPart, ecr:CompleteLayerUpload, ecr:PutImage,
-# ecr:DescribeImages, ecs:DescribeClusters, ecs:DescribeServices, ecs:DescribeTaskDefinition,
+# ecr:DescribeImages, ecr:DescribeImageScanFindings, ecr:DescribeImageScanStatus (read-only, for the scan gate), ecs:DescribeClusters, ecs:DescribeServices, ecs:DescribeTaskDefinition,
 # ecs:RegisterTaskDefinition, ecs:UpdateService, iam:PassRole (execution/task roles only),
 # sts:GetCallerIdentity, plus ssm:GetParameter scoped to exactly
 # arn:aws:ssm:@REGION@:@ACCOUNT@:parameter/adie/@ACCOUNT@/@NAME@/@ENV@/deploy-authorization
@@ -39,12 +41,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      # ADMIN: replace with this project's real install/test/image-build commands,
-      # producing a local image tagged "app:build". Review this step's dependencies
-      # carefully - this job (unlike static/lambda's) has ECR push credentials.
-      - name: "Install, test and build image (ADMIN: fill in real commands before enabling)"
+      # Runs BEFORE any AWS credentials are configured in this job, so a compromised
+      # dependency pulled in by the Dockerfile cannot reach ECR push at build time.
+      # Put project tests inside the Dockerfile (e.g. a multi-stage `test` target that the
+      # final stage depends on) so a failing test fails the image build. ADMIN: change
+      # the Dockerfile path / build context below if they are not the repository root.
+      - name: Build image from the repository Dockerfile
         run: |
-          echo "::error::Replace this step with the project's real install/test/image-build commands before enabling auto-deploy." && exit 1
+          test -f Dockerfile || { echo "::error::No Dockerfile at the repository root. Add one (or change the path in this step) before enabling auto-deploy."; exit 1; }
+          docker build --pull --file Dockerfile --tag app:build .
       - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e
         with:
           role-to-assume: '@ROLE@'
@@ -61,6 +66,25 @@ jobs:
           digest=$(aws ecr describe-images --repository-name '@ECRREPO@' --image-ids imageTag="${{ github.sha }}" --query 'imageDetails[0].imageDigest' --output text)
           echo "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::Could not resolve a valid immutable digest for the pushed image"; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      # ECR scan-on-push is enabled by the ecs Terraform module. Gate here, in the build job,
+      # so the publish job (which needs: build) never runs for a vulnerable image. The image
+      # is already pushed under an immutable tag but is not deployed to anything.
+      - name: Wait for ECR vulnerability scan; block on CRITICAL or HIGH findings
+        env:
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          aws ecr wait image-scan-complete --repository-name '@ECRREPO@' --image-id imageDigest="$IMAGE_DIGEST"
+          aws ecr describe-image-scan-findings --repository-name '@ECRREPO@' --image-id imageDigest="$IMAGE_DIGEST" --output json > scan.json
+          python3 - <<'PY'
+          import json, sys
+          findings = json.load(open("scan.json"))["imageScanFindings"]
+          counts = findings.get("findingSeverityCounts", {})
+          print("Scan severity counts:", counts or "none")
+          blocked = {k: v for k, v in counts.items() if k in ("CRITICAL", "HIGH") and v}
+          if blocked:
+              print(f"::error::Image has blocking vulnerabilities {blocked}; refusing to deploy. Fix or rebuild the image.")
+              sys.exit(1)
+          PY
   publish:
     needs: build
     if: github.repository == '@REPO@' && github.ref == 'refs/heads/@BRANCH@'

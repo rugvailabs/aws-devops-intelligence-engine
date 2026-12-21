@@ -4085,6 +4085,23 @@ class TestADIE(unittest.TestCase):
         self.assertIn("push:",content); self.assertIn("branches: ['main']",content)
         self.assertNotIn("@BRANCH@",content); self.assertNotIn("@NAME@",content); self.assertNotIn("@ACCOUNT@",content)
         self.assertTrue(result["auto_deploy"])
+    def test_ecs_autodeploy_template_builds_scans_and_gates_publish(self):
+        # The ECS auto-deploy workflow must really build the image (no placeholder that
+        # always fails), build before any AWS credential step, block on CRITICAL/HIGH ECR
+        # scan findings inside the build job, and only publish a digest the build job produced.
+        wf=(adie.ASSETS/"github/ecs-autodeploy.yml.txt").read_text(encoding="utf-8")
+        self.assertNotIn("ADMIN: fill in real commands",wf)
+        self.assertIn("docker build --pull --file Dockerfile --tag app:build .",wf)
+        build_job=wf[wf.index("  build:"):wf.index("  publish:")]
+        self.assertLess(build_job.index("docker build"),build_job.index("configure-aws-credentials"))
+        self.assertLess(build_job.index("docker push"),build_job.index("image-scan-complete"))
+        self.assertIn("describe-image-scan-findings",build_job)
+        self.assertIn('("CRITICAL", "HIGH")',build_job)
+        self.assertIn("needs: build",wf[wf.index("  publish:"):])
+        self.assertIn("ecr:DescribeImageScanFindings",wf)
+        # Pushed under the immutable commit-SHA tag, deployed by digest only.
+        self.assertIn("${{ github.sha }}",build_job)
+        self.assertIn("needs.build.outputs.digest",wf)
     def test_workflow_template_default_not_auto_deploy(self):
         # Sanity: argparse.Namespace with no auto_deploy attribute at all (every pre-existing
         # test fixture) must still behave exactly as before - getattr(...,False) default.
