@@ -2849,6 +2849,70 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(augmented["_session_access_key_id"],"a")
         self.assertEqual(augmented["name"],"demo")
 
+    # --- Onboarding sequence: a broken company role must never block every command --
+    @patch.object(adie,"assume_company_role",side_effect=adie.Refusal("aws command failed (code 254)."))
+    def test_resolve_company_session_never_blocks_on_assume_failure(self,_assume):
+        # Confirmed gap: this used to raise straight through main()'s chokepoint, which
+        # runs before EVERY project-scoped command's own dispatch - including plan
+        # (zero AWS calls at all) and preflight/onboarding-status (the literal tools for
+        # diagnosing exactly this kind of gap). A broken role assumption made it
+        # impossible to even run the commands that would explain why.
+        result=adie.resolve_company_session(self.p,self.CC)
+        self.assertNotIn("_session_access_key_id",result)
+        self.assertIn("_company_session_error",result)
+        self.assertIn(self.CC["company_role_arn"],result["_company_session_error"])
+    @patch.object(adie,"assume_company_role",side_effect=adie.Refusal("aws command failed (code 254)."))
+    def test_resolve_company_session_logs_assume_failure(self,_assume):
+        adie.resolve_company_session(self.p,self.CC)
+        events=[e["event"] for e in adie.read_jsonl(self.p.p("audit.jsonl"))]
+        self.assertIn("COMPANY_SESSION_ASSUME_FAILED",events)
+    @patch.object(adie,"aws",return_value={"Account":"123456789012","Arn":"arn:aws:iam::123456789012:user/alice"})
+    def test_identity_surfaces_company_session_error(self,_aws):
+        cfg={**self.CC,"_company_session_error":"Could not assume configured company_role_arn."}
+        ident=adie.identity(cfg)
+        self.assertEqual(ident["company_session_error"],"Could not assume configured company_role_arn.")
+    @patch.object(adie,"identity",return_value=IDENT)
+    def test_prepare_tf_plan_refuses_clearly_when_company_session_failed(self,_ident):
+        self.planned()
+        cfg={**CFG,"_company_session_error":"Could not assume configured company_role_arn 'arn:...'."}
+        with self.assertRaisesRegex(adie.Refusal,"Could not assume configured company_role_arn"):
+            adie.prepare_tf_plan(self.p,cfg)
+        self.assertFalse(self.p.p("infra-review.json").exists())  # never created under the wrong identity
+    @patch.object(adie,"checked_review")
+    def test_provision_refuses_clearly_when_company_session_failed(self,checked_review):
+        self.planned()
+        cfg={**CFG,"_company_session_error":"Could not assume configured company_role_arn 'arn:...'."}
+        with self.assertRaisesRegex(adie.Refusal,"Could not assume configured company_role_arn"):
+            adie.provision(self.p,cfg)
+        checked_review.assert_not_called()  # never even reached the identity-match check
+    @patch.object(adie,"aws")
+    def test_preflight_permissions_notes_company_session_error_when_allowed(self,aws):
+        aws.side_effect=[{"Account":"123456789012","Arn":"arn:aws:iam::123456789012:user/alice"},
+                         {"EvaluationResults":[{"EvalActionName":a,"EvalDecision":"allowed"} for a in adie.PATTERN_REQUIRED_ACTIONS["dynamodb"]]}]
+        cfg={**CFG,"_company_session_error":"Could not assume configured company_role_arn 'arn:...'."}
+        result=adie.preflight_permissions(cfg,"dynamodb")
+        self.assertEqual(result["result"],"ALLOWED")
+        self.assertIn("Could not assume configured company_role_arn",result.get("note",""))
+    @patch.object(adie,"discover_company_role",return_value=None)
+    @patch.object(adie,"aws")
+    def test_preflight_permissions_notes_company_session_error_when_simulate_unavailable(self,aws,_discover):
+        ident_response={"Account":"123456789012","Arn":"arn:aws:iam::123456789012:user/alice"}
+        aws.side_effect=[ident_response,adie.Refusal("aws command failed (code 255)."),ident_response]
+        cfg={**CFG,"_company_session_error":"Could not assume configured company_role_arn 'arn:...'."}
+        result=adie.preflight_permissions(cfg,"dynamodb")
+        self.assertEqual(result["result"],"SKIPPED_UNAVAILABLE")
+        self.assertIn("Could not assume configured company_role_arn",result["note"])
+    @patch.object(adie,"discover_company_role",return_value=None)
+    @patch.object(adie,"aws",return_value={})
+    def test_onboarding_status_surfaces_company_session_error(self,_aws,_discover):
+        cfg={**CFG,"_company_session_error":"Could not assume configured company_role_arn 'arn:...'."}
+        result=adie.onboarding_status(cfg)
+        self.assertEqual(result["company_session_error"],cfg["_company_session_error"])
+    @patch.object(adie,"discover_company_role",return_value=None)
+    @patch.object(adie,"aws",return_value={})
+    def test_onboarding_status_omits_company_session_error_when_absent(self,_aws,_discover):
+        self.assertNotIn("company_session_error",adie.onboarding_status(CFG))
+
     # --- Company role: fingerprint stability, credential selection, audit fields --
     def test_fingerprint_ignores_underscore_prefixed_keys(self):
         self.assertEqual(adie.fingerprint({"a":1,"_b":2}),adie.fingerprint({"a":1}))
@@ -2876,9 +2940,20 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(env["AWS_PROFILE"],"sandbox"); self.assertNotIn("AWS_ACCESS_KEY_ID",env)
     @patch.object(adie,"aws",return_value={"Account":"123456789012","Arn":"arn:aws:sts::123456789012:assumed-role/adie-deploy-development/x"})
     def test_identity_embeds_assumed_role_and_session_tags(self, _):
-        ident=adie.identity(self.CC)
+        # rc19: assumed_role_arn is only claimed once a session was actually resolved
+        # (_session_access_key_id present) - see identity()'s own comment.
+        cfg={**self.CC,"_session_access_key_id":"a","_session_secret_access_key":"b","_session_token":"c"}
+        ident=adie.identity(cfg)
         self.assertEqual(ident["assumed_role_arn"],self.CC["company_role_arn"])
         self.assertEqual(ident["session_tags"],{"Project":"demo","Environment":"development"})
+    @patch.object(adie,"aws",return_value={"Account":"123456789012","Arn":"arn:aws:iam::123456789012:user/alice"})
+    def test_identity_omits_assumed_role_when_session_not_resolved(self, _):
+        # Confirmed gap (onboarding sequence): a configured-but-unassumable
+        # company_role_arn must never be reported as if the role were actually in
+        # effect - identity() must reflect what sts get-caller-identity actually
+        # returned, not what was merely configured.
+        ident=adie.identity(self.CC)
+        self.assertNotIn("assumed_role_arn",ident); self.assertNotIn("session_tags",ident)
     @patch.object(adie,"aws",return_value={"Account":"123456789012","Arn":"arn:aws:sts::123456789012:assumed-role/x/y"})
     def test_identity_omits_company_fields_without_company_role_arn(self, _):
         ident=adie.identity(CFG)

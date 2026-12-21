@@ -25,7 +25,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc18"
+VERSION = "2.0.0-rc19"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -485,6 +485,14 @@ def preflight_permissions(cfg, pattern):
         return {"pattern": pattern, "checked_actions": [], "result": "SKIPPED_NOT_APPLICABLE",
                 "note": "This pattern has no AWS IAM action list to check (e.g. mongodb-atlas uses its own API-key auth)."}
     ident = identity(cfg)
+    # Root-cause fix (onboarding sequence): resolve_company_session now falls back to
+    # the base profile rather than blocking (see its own comment) - preflight is the
+    # tool that exists specifically to diagnose permission problems, so it must say so
+    # plainly whenever that's what's actually going on, in every outcome below,
+    # including ALLOWED (a check that happens to pass under the wrong, unintended
+    # identity is still worth flagging - it answers "does my base profile have this,"
+    # not "does my company role have this").
+    session_note = cfg.get("_company_session_error")
     tags = session_tags(cfg)
     context_entries = [f"ContextKeyName=aws:PrincipalTag/{k},ContextKeyValues={v},ContextKeyType=string" for k, v in tags.items()]
     try:
@@ -510,6 +518,7 @@ def preflight_permissions(cfg, pattern):
             else:
                 note += (f" No company role found yet. If this identity has administrative permissions itself, run "
                          f"`auto-bootstrap-company --patterns {pattern}` to self-serve; otherwise ask your administrator to run: {company_bootstrap_request(cfg, pattern)}")
+        if session_note: note = session_note + " " + note
         return {"pattern": pattern, "checked_actions": actions, "result": "SKIPPED_UNAVAILABLE", "note": note}
     denied = sorted({r["EvalActionName"] for r in result.get("EvaluationResults", []) if r.get("EvalDecision") != "allowed"})
     # GIndustries gaps #4/#5: this used to only run when company_role_arn was set, so a
@@ -532,8 +541,11 @@ def preflight_permissions(cfg, pattern):
             else:
                 guidance = (f"no company role found - if this identity has administrative permissions itself, run "
                            f"`auto-bootstrap-company --patterns {pattern}` to self-serve; otherwise ask your administrator to run: {company_bootstrap_request(cfg, pattern)}")
-        raise Refusal(f"Preflight refused: missing permission(s) for pattern {pattern!r}: {denied}. Contact your administrator - {guidance}.")
-    return {"pattern": pattern, "checked_actions": actions, "result": "ALLOWED"}
+        raise Refusal((session_note + " " if session_note else "") +
+                      f"Preflight refused: missing permission(s) for pattern {pattern!r}: {denied}. Contact your administrator - {guidance}.")
+    result_dict = {"pattern": pattern, "checked_actions": actions, "result": "ALLOWED"}
+    if session_note: result_dict["note"] = session_note
+    return result_dict
 
 def trusted_principal_arn_list(value):
     items = csv_list(value)
@@ -826,15 +838,23 @@ def onboarding_status(cfg):
         state_bucket_found = True
     except Refusal:
         state_bucket_found = False
-    return {"account_id": cfg["account_id"], "environment": cfg["environment"],
-            "company_role_discovered": bool(role_arn), "company_role_arn": role_arn,
-            "terraform_state_bucket_discovered": state_bucket_found,
-            "terraform_state_bucket_name": state_bucket if state_bucket_found else None,
-            "onboarded": bool(role_arn),
-            "note": "Read-only. 'onboarded' reflects whether a company deployment role was found - "
-                    "the permission-blocking prerequisite. The state bucket is separately needed only for "
-                    "staging/production, and - like the company role - is auto-adopted into the project "
-                    "automatically once discoverable; this just reports status."}
+    result = {"account_id": cfg["account_id"], "environment": cfg["environment"],
+              "company_role_discovered": bool(role_arn), "company_role_arn": role_arn,
+              "terraform_state_bucket_discovered": state_bucket_found,
+              "terraform_state_bucket_name": state_bucket if state_bucket_found else None,
+              "onboarded": bool(role_arn),
+              "note": "Read-only. 'onboarded' reflects whether a company deployment role was found - "
+                      "the permission-blocking prerequisite. The state bucket is separately needed only for "
+                      "staging/production, and - like the company role - is auto-adopted into the project "
+                      "automatically once discoverable; this just reports status."}
+    # Root-cause fix (onboarding sequence): "discoverable by name" and "actually
+    # assumable" are different facts - a role this project already adopted
+    # (company_role_arn configured) can still fail to assume (trust policy, revocation,
+    # propagation delay) even though discover_company_role above still finds it by its
+    # deterministic name. Surface that distinction explicitly rather than reporting
+    # "onboarded: true" with no hint that deployments are currently blocked anyway.
+    if cfg.get("_company_session_error"): result["company_session_error"] = cfg["_company_session_error"]
+    return result
 
 def deploy_authorization_parameter_name(cfg):
     return f"/adie/{cfg['account_id']}/{cfg['name']}/{cfg['environment']}/deploy-authorization"
@@ -1266,8 +1286,16 @@ def identity(cfg):
     require(arn.startswith(("arn:aws:iam::", "arn:aws:sts::")) and not arn.endswith(":root"), "Only commercial AWS non-root identities supported.")
     require(f":{cfg['account_id']}:" in arn, "Caller ARN/account mismatch.")
     ident = {"account_id":response["Account"], "arn":arn, "region":cfg["region"], "profile":cfg["profile"]}
-    if cfg.get("company_role_arn"):
+    # Root-cause fix (onboarding sequence): only claim assumed_role_arn when a session
+    # was actually resolved (resolve_company_session sets _session_access_key_id) - a
+    # configured but unassumable company_role_arn (resolve_company_session now falls
+    # back to the base profile rather than blocking, see its own comment) must never be
+    # reported as if the role were actually in effect; arn above already correctly
+    # reflects whichever identity sts get-caller-identity actually returned.
+    if cfg.get("company_role_arn") and cfg.get("_session_access_key_id"):
         ident["assumed_role_arn"] = cfg["company_role_arn"]; ident["session_tags"] = session_tags(cfg)
+    if cfg.get("_company_session_error"):
+        ident["company_session_error"] = cfg["_company_session_error"]
     return ident
 
 def validate_config(c):
@@ -1337,8 +1365,31 @@ def resolve_company_session(p, cfg):
     # main()). Everything downstream keeps passing the same cfg dict exactly as before;
     # it just now carries three private, non-persisted keys when a company role is
     # configured. Projects that never set company_role_arn are byte-for-byte unaffected.
+    #
+    # Root-cause fix (onboarding sequence, confirmed gap): this used to let a failed
+    # sts assume-role call (trust policy not yet propagated, revoked, misconfigured)
+    # raise straight through the main() chokepoint - which runs before EVERY project-
+    # scoped command's own dispatch, including plan (makes zero AWS calls at all) and
+    # preflight/onboarding-status (the literal tools for diagnosing exactly this kind of
+    # gap). A broken role assumption made it impossible to even run the commands that
+    # would tell you the role assumption was broken. Now best-effort, matching the two
+    # sibling calls already on this same chokepoint line (maybe_adopt_company_role/
+    # maybe_adopt_state_bucket, both already never-raise) - falls back to the operator's
+    # own base profile instead. This is safe, not a weakened boundary: checked_review's
+    # own identity(cfg)==identity(cfg)-at-review-time re-check is the actual safeguard
+    # at the one point that mutates AWS, independent of this function entirely - a
+    # fallback to the base profile here just means whatever runs next accurately sees
+    # that profile's own (ordinarily much narrower) permissions, which is the correct
+    # diagnostic, not a gap for an unprivileged employee to exploit.
     if not cfg.get("company_role_arn"): return cfg
-    creds = company_identity_session(p, cfg)
+    try:
+        creds = company_identity_session(p, cfg)
+    except Refusal:
+        p.log("COMPANY_SESSION_ASSUME_FAILED", role_arn=cfg["company_role_arn"])
+        return {**cfg, "_company_session_error": f"Could not assume configured company_role_arn {cfg['company_role_arn']!r} "
+                                                    "(trust policy, propagation delay, or revocation) - running as the "
+                                                    "base profile instead; ask an administrator to confirm the role's "
+                                                    "trust policy allows this identity."}
     return {**cfg, "_session_access_key_id": creds["AccessKeyId"], "_session_secret_access_key": creds["SecretAccessKey"],
             "_session_token": creds["SessionToken"]}
 
@@ -1668,7 +1719,15 @@ def verify_tf_inputs(p,cfg):
     return verify_infra_inputs("static",p,cfg)
 
 def prepare_tf_plan(p,cfg):
-    plan=assert_plan(p,cfg); ident=identity(cfg); pattern=plan["pattern"]; verify_infra_inputs(pattern,p,cfg)
+    plan=assert_plan(p,cfg)
+    # Root-cause fix (onboarding sequence): resolve_company_session now falls back to
+    # the base profile rather than blocking every command (see its own comment) - but
+    # a mutating path must never silently proceed under an unintended fallback identity
+    # just because the chokepoint let it through. Refuse clearly here, before a review
+    # is ever created under the wrong identity, rather than only discovering this later
+    # via checked_review's generic "Identity changed." at provision time.
+    if cfg.get("_company_session_error"): raise Refusal(cfg["_company_session_error"])
+    ident=identity(cfg); pattern=plan["pattern"]; verify_infra_inputs(pattern,p,cfg)
     # Root-cause fix (GIndustries + CallTheDriver rc5 finding): preflight's result used
     # to be discarded here - a SKIPPED_UNAVAILABLE check looked identical to ALLOWED to
     # whoever ran tf-plan, since neither raised and neither was ever shown. Capture it
@@ -2305,6 +2364,11 @@ def _tf_apply_once(p, cfg, args, timeout):
     return outcome
 
 def provision(p,cfg):
+    # Defense in depth, same as prepare_tf_plan's own check: time may have passed since
+    # tf-plan/approve, and a session that resolved fine then could fail now (or vice
+    # versa) - checked_review's identity comparison below would already catch this as a
+    # generic "Identity changed.", but this gives the specific, actionable reason first.
+    if cfg.get("_company_session_error"): raise Refusal(cfg["_company_session_error"])
     r=checked_review(p,cfg,"infra"); verify_state_bucket(cfg)
     pattern=p.get("plan.json")["pattern"]; spec=pattern_spec(pattern)
     require(r["files"]==verify_infra_inputs(pattern,p,cfg) and r["plan_file_sha256"]==filehash(p.tf/"approved.tfplan"),"Terraform files or binary plan changed.")
