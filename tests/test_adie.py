@@ -2465,6 +2465,51 @@ class TestADIE(unittest.TestCase):
             with self.assertRaisesRegex(adie.Refusal,"cannot independently verify"):
                 adie.tf_apply_monitored(self.p,CFG,"approved.tfplan",timeout=60)
         self.assertEqual(popen.call_count,1)  # never retried
+    def test_tf_apply_monitored_s3_create_then_terraform_internal_headbucket_access_denied(self):
+        # rc14: a *different* root cause than the original kalanestham incident - not a
+        # throttle/race, but a permission gap in a call the Terraform AWS provider makes
+        # internally (HeadBucket, to confirm bucket-creation propagation) that is separate
+        # from anything ADIE's own Python code ever calls directly (_check_s3_bucket_exists
+        # uses GetBucketTagging, not HeadBucket). AWS still created the bucket; Terraform's
+        # own event stream never reaches apply_complete for it either way. Confirms the
+        # resource-existence gate - not pattern-matching on the diagnostic text - is what
+        # correctly blocks retry here, regardless of whether the underlying error reads as
+        # a timeout or as AccessDenied.
+        lines=[json.dumps({"type":"apply_start","hook":{"resource":{"addr":"aws_s3_bucket.site"}}})+"\n",
+               json.dumps({"type":"apply_errored","hook":{"resource":{"addr":"aws_s3_bucket.site"}}})+"\n",
+               json.dumps({"type":"diagnostic","diagnostic":{"severity":"error",
+                           "summary":"AccessDenied: HeadBucket",
+                           "detail":"error creating S3 Bucket (adie-123456789012-demo-development): AccessDenied: User is not authorized to perform: s3:ListBucket"}})+"\n"]
+        proc=MagicMock(); proc.stdout=iter(lines); proc.pid=1; proc.returncode=1
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)), \
+             patch.object(adie.subprocess,"Popen",return_value=proc) as popen, \
+             patch.object(adie,"resource_existence_status",return_value={"status":"exists"}) as check:
+            with self.assertRaisesRegex(adie.Refusal,"already exists"):
+                adie.tf_apply_monitored(self.p,CFG,"approved.tfplan",timeout=60)
+        self.assertEqual(popen.call_count,1)  # never retried
+        check.assert_called_once_with(CFG,"aws_s3_bucket","adie-123456789012-demo-development")
+    def test_tf_apply_monitored_repeated_waiter_failure_still_gated_by_existence_check(self):
+        # rc14: a resource whose create call succeeded but whose own AWS-SDK waiter (the
+        # Terraform provider's internal poll-until-ready loop, e.g. DescribeDBInstances
+        # until status=available) fails repeatedly before giving up - several apply_progress
+        # events for the same resource, never apply_complete, then apply_errored. Confirms
+        # many non-terminal progress events don't change the outcome: still exactly one
+        # Popen call, still gated by a live AWS existence check rather than retried blindly.
+        lines=[json.dumps({"type":"apply_start","hook":{"resource":{"addr":"aws_db_instance.main"}}})+"\n",
+               json.dumps({"type":"apply_progress","hook":{"resource":{"addr":"aws_db_instance.main"},"elapsed_seconds":30}})+"\n",
+               json.dumps({"type":"apply_progress","hook":{"resource":{"addr":"aws_db_instance.main"},"elapsed_seconds":60}})+"\n",
+               json.dumps({"type":"apply_progress","hook":{"resource":{"addr":"aws_db_instance.main"},"elapsed_seconds":90}})+"\n",
+               json.dumps({"type":"apply_errored","hook":{"resource":{"addr":"aws_db_instance.main"}}})+"\n",
+               json.dumps({"type":"diagnostic","diagnostic":{"severity":"error",
+                           "summary":"Error waiting for RDS instance to become available: context deadline exceeded"}})+"\n"]
+        proc=MagicMock(); proc.stdout=iter(lines); proc.pid=1; proc.returncode=1
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)), \
+             patch.object(adie.subprocess,"Popen",return_value=proc) as popen, \
+             patch.object(adie,"resource_existence_status",return_value={"status":"exists"}) as check:
+            with self.assertRaisesRegex(adie.Refusal,"already exists"):
+                adie.tf_apply_monitored(self.p,CFG,"approved.tfplan",timeout=60)
+        self.assertEqual(popen.call_count,1)  # never retried despite repeated progress events
+        check.assert_called_once_with(CFG,"aws_db_instance","adie-123456789012-demo-development")
 
     # --- Resource existence verification: tri-state, never treats "inconclusive" as "safe" --
     @patch.object(adie,"aws")
@@ -3248,6 +3293,16 @@ class TestADIE(unittest.TestCase):
         self.assertIn("sts:GetCallerIdentity",actions); self.assertIn("iam:SimulatePrincipalPolicy",actions)
         for a in adie.PATTERN_REQUIRED_ACTIONS["dynamodb"]: self.assertIn(a,actions)
         self.assertNotIn("ecs:CreateCluster",actions)
+    def test_derive_boundary_actions_covers_terraform_provider_internal_headbucket_call(self):
+        # rc14: the boundary must cover what the Terraform AWS provider itself calls
+        # internally (HeadBucket, to confirm S3 bucket-creation propagation) - not just
+        # the actions ADIE's own Python code invokes directly - for every S3-bucket-
+        # creating pattern, or a scoped company-bootstrap role hits this deterministically
+        # on its very first deploy.
+        for pattern in ("static","ec2","terraform-state-bootstrap"):
+            actions=adie.derive_boundary_actions([pattern])
+            self.assertIn("s3:ListBucket",actions,pattern); self.assertIn("s3:HeadBucket",actions,pattern)
+        self.assertNotIn("s3:ListBucket",adie.derive_boundary_actions(["ecs"]))
     def test_derive_boundary_actions_is_sorted_and_deduplicated(self):
         actions=adie.derive_boundary_actions(["ecs","lambda"])
         self.assertEqual(actions,sorted(set(actions)))

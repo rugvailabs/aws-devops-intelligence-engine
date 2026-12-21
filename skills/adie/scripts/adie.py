@@ -24,7 +24,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc13"
+VERSION = "2.0.0-rc14"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -364,7 +364,7 @@ EXECUTABLE_PATTERNS = {"static", "ecs", "dynamodb", "rds-postgres", "lambda", "g
 # terraform apply would hit AccessDenied partway through. mongodb-atlas uses the Atlas
 # provider's own API-key auth, not AWS IAM at all - deliberately empty, not an oversight.
 PATTERN_REQUIRED_ACTIONS = {
-    "static": ["s3:CreateBucket", "s3:PutBucketTagging", "s3:GetBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
+    "static": ["s3:CreateBucket", "s3:ListBucket", "s3:HeadBucket", "s3:PutBucketTagging", "s3:GetBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
                "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutBucketPolicy", "s3:GetBucketPolicy",
                "cloudfront:CreateOriginAccessControl", "cloudfront:CreateDistribution", "cloudfront:TagResource", "cloudfront:GetDistribution",
                "acm:RequestCertificate", "acm:DescribeCertificate", "acm:AddTagsToCertificate",
@@ -404,7 +404,7 @@ PATTERN_REQUIRED_ACTIONS = {
             # it; s3:PutObject/ssm:SendCommand/ssm:GetCommandInvocation are what the
             # *operator* needs at release time (the instance's own role is separate,
             # see the Terraform module's aws_iam_role_policy.instance_artifacts).
-            "s3:CreateBucket", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
+            "s3:CreateBucket", "s3:ListBucket", "s3:HeadBucket", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
             "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutObject",
             "ssm:CreateDocument", "ssm:DescribeDocument", "ssm:AddTagsToResource", "ssm:SendCommand", "ssm:GetCommandInvocation",
             "ssm:PutParameter", "route53:ChangeResourceRecordSets", "route53:GetHostedZone", "route53:ListResourceRecordSets"],
@@ -417,7 +417,7 @@ PATTERN_REQUIRED_ACTIONS = {
     "eks": ["eks:CreateCluster", "eks:DescribeCluster", "eks:TagResource", "eks:CreateNodegroup", "eks:DescribeNodegroup",
             "eks:UpdateNodegroupConfig", "iam:CreateRole", "iam:GetRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole",
             "iam:TagRole", "ec2:DescribeSubnets", "ec2:DescribeVpcs", "ec2:DescribeRouteTables", "ec2:DescribeSecurityGroups"],
-    "terraform-state-bootstrap": ["s3:CreateBucket", "s3:PutBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
+    "terraform-state-bootstrap": ["s3:CreateBucket", "s3:ListBucket", "s3:HeadBucket", "s3:PutBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
                                   "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutBucketPolicy", "s3:GetBucketPolicy",
                                   "s3:GetBucketTagging"],
 }
@@ -439,6 +439,21 @@ for _action in ("tag:GetResources", "s3:GetBucketPublicAccessBlock", "s3:GetBuck
     for _actions in PATTERN_REQUIRED_ACTIONS.values():
         if _actions and _action not in _actions: _actions.append(_action)
 del _action, _actions
+
+# Root-cause fix (permission preflight/company-bootstrap completeness: Terraform
+# *provider*-internal calls, not just the AWS actions ADIE's own Python code invokes
+# directly). The AWS provider's aws_s3_bucket resource calls HeadBucket internally - once
+# to confirm create-propagation right after CreateBucket, and again on every subsequent
+# plan/refresh for the resource's whole lifetime - which is a separate API call from
+# anything ADIE itself ever invokes (_check_s3_bucket_exists uses GetBucketTagging, not
+# HeadBucket). AWS's own S3 API reference documents HeadBucket as authorized via the
+# s3:ListBucket permission; some IAM tooling also recognizes a distinct s3:HeadBucket
+# action string. Both are added (both read-only, no least-privilege cost) since which one
+# a given AWS/provider version actually checks was not independently verified against a
+# live account - flagged, not assumed, same as this file's other unverified-but-safe
+# additions. Added individually to the three S3-bucket-creating patterns (static, ec2,
+# terraform-state-bootstrap) above, not via the universal-injection loop, since no other
+# pattern needs it.
 
 def preflight_permissions(cfg, pattern):
     # Read-only (iam:SimulatePrincipalPolicy mutates nothing); the real authorization
