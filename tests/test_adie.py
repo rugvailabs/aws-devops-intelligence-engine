@@ -3049,4 +3049,161 @@ class TestADIE(unittest.TestCase):
                           {"Status":"Suspended"}]
         with self.assertRaisesRegex(adie.Refusal,"versioning"):
             adie.verify_terraform_state_bootstrap_inventory(self.p,CFG)
+
+    # --- rc7 root-cause fix: unified automatic onboarding + permission reconciliation --
+    ROLE_ARN="arn:aws:iam::123456789012:role/adie-123456789012-company-bootstrap-development"
+    ADMIN_IDENT={**IDENT,"arn":"arn:aws:iam::123456789012:role/Deployers"}
+
+    # maybe_adopt_company_role: auto-resume on retry, zero employee action
+    @patch.object(adie,"discover_company_role",return_value=ROLE_ARN)
+    def test_maybe_adopt_company_role_adopts_newly_available_role(self,_discover):
+        updated=adie.maybe_adopt_company_role(self.p,CFG)
+        self.assertEqual(updated["company_role_arn"],self.ROLE_ARN)
+        self.assertEqual(self.p.get("project.json")["company_role_arn"],self.ROLE_ARN)
+    @patch.object(adie,"discover_company_role")
+    def test_maybe_adopt_company_role_noop_when_already_configured(self,discover):
+        updated=adie.maybe_adopt_company_role(self.p,self.CC)
+        self.assertEqual(updated,self.CC); discover.assert_not_called()
+        self.assertNotIn("company_role_arn",self.p.get("project.json"))
+    @patch.object(adie,"discover_company_role",return_value=None)
+    def test_maybe_adopt_company_role_noop_when_discovery_fails(self,_discover):
+        updated=adie.maybe_adopt_company_role(self.p,CFG)
+        self.assertEqual(updated,CFG)
+        self.assertNotIn("company_role_arn",self.p.get("project.json"))
+    # Regression: auto-adopting a role must re-stamp an existing plan.json's
+    # config_fingerprint, or the very next command hits "Project configuration
+    # changed: replan." - turning auto-resume back into a manual step.
+    @patch.object(adie,"discover_company_role",return_value=ROLE_ARN)
+    def test_maybe_adopt_company_role_resyncs_existing_plan_fingerprint(self,_discover):
+        plan=self.planned()
+        self.assertEqual(plan["config_fingerprint"],adie.fingerprint(CFG))
+        updated=adie.maybe_adopt_company_role(self.p,CFG)
+        self.assertEqual(self.p.get("plan.json")["config_fingerprint"],adie.fingerprint(updated))
+        adie.assert_plan(self.p,updated)
+
+    # can_self_bootstrap: fails closed, unlike preflight's fail-open
+    @patch.object(adie,"identity",return_value=ADMIN_IDENT)
+    @patch.object(adie,"aws")
+    def test_can_self_bootstrap_true_when_all_actions_allowed(self,aws,_ident):
+        aws.return_value={"EvaluationResults":[{"EvalActionName":"iam:CreateRole","EvalDecision":"allowed"}]}
+        self.assertTrue(adie.can_self_bootstrap(CFG,["dynamodb:CreateTable"]))
+    @patch.object(adie,"identity",return_value=ADMIN_IDENT)
+    @patch.object(adie,"aws")
+    def test_can_self_bootstrap_false_when_any_action_denied(self,aws,_ident):
+        aws.return_value={"EvaluationResults":[{"EvalActionName":"iam:CreateRole","EvalDecision":"explicitDeny"}]}
+        self.assertFalse(adie.can_self_bootstrap(CFG,["dynamodb:CreateTable"]))
+    @patch.object(adie,"identity",return_value=ADMIN_IDENT)
+    @patch.object(adie,"aws",side_effect=adie.Refusal("aws command failed (code 254)."))
+    def test_can_self_bootstrap_false_when_check_itself_unavailable(self,_aws,_ident):
+        self.assertFalse(adie.can_self_bootstrap(CFG,["dynamodb:CreateTable"]))
+
+    # auto_bootstrap_company: refusal paths never bypass AWS controls or approval
+    @patch.object(adie,"identity",return_value=IDENT)
+    def test_auto_bootstrap_company_refuses_for_assumed_role_identity(self,_ident):
+        with self.assertRaisesRegex(adie.Refusal,"assumed-role session"):
+            adie.auto_bootstrap_company(self.p,CFG,"dynamodb")
+    @patch.object(adie,"can_self_bootstrap",return_value=False)
+    @patch.object(adie,"identity",return_value=ADMIN_IDENT)
+    def test_auto_bootstrap_company_refuses_when_insufficient_permissions(self,_ident,_csb):
+        with self.assertRaisesRegex(adie.Refusal,"Ask your administrator to run"):
+            adie.auto_bootstrap_company(self.p,CFG,"dynamodb")
+    @patch.object(adie,"can_self_bootstrap",return_value=True)
+    @patch.object(adie,"identity",return_value=ADMIN_IDENT)
+    def test_auto_bootstrap_company_refuses_when_project_already_has_terraform(self,_ident,_csb):
+        self.p.tf.mkdir(parents=True)
+        with self.assertRaisesRegex(adie.Refusal,"fresh, dedicated project directory"):
+            adie.auto_bootstrap_company(self.p,CFG,"dynamodb")
+
+    # auto_bootstrap_company: self-sufficient identity executes bootstrap automatically,
+    # stopping at the one mandatory human-typed approval - this IS the "first-time
+    # onboarding" workflow (no company_role_arn exists yet anywhere for this account).
+    @patch.object(adie,"check_changes",return_value=[])
+    @patch.object(adie,"verify_state_bucket")
+    @patch.object(adie,"verify_infra_inputs",return_value={})
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"can_self_bootstrap",return_value=True)
+    @patch.object(adie,"identity",return_value=ADMIN_IDENT)
+    def test_auto_bootstrap_company_self_sufficient_identity_produces_infra_review(self,_ident,_csb,tf_run,_vii,_vsb,_cc):
+        def fake_tf_run(proj,cfg,*rest,**kw):
+            if rest and rest[0]=="plan": (proj.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+            if rest and rest[0]=="show": return '{"resource_changes":[]}'
+            return ""
+        tf_run.side_effect=fake_tf_run
+        result=adie.auto_bootstrap_company(self.p,CFG,"dynamodb,ecs")
+        self.assertEqual(result["review"]["kind"],"infra")
+        self.assertTrue(self.p.p("infra-review.json").is_file())
+        v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
+        self.assertEqual(v["trusted_principal_arns"],[self.ADMIN_IDENT["arn"]])
+
+    # onboarding_status: read-only, never gates or mutates anything itself
+    @patch.object(adie,"discover_company_role",return_value=ROLE_ARN)
+    @patch.object(adie,"aws",return_value={})
+    def test_onboarding_status_reports_onboarded_when_role_and_bucket_found(self,_aws,_discover):
+        result=adie.onboarding_status(CFG)
+        self.assertTrue(result["onboarded"]); self.assertTrue(result["terraform_state_bucket_discovered"])
+        self.assertEqual(result["company_role_arn"],self.ROLE_ARN)
+    @patch.object(adie,"discover_company_role",return_value=None)
+    @patch.object(adie,"aws",side_effect=adie.Refusal("aws command failed (code 254)."))
+    def test_onboarding_status_reports_not_onboarded_when_nothing_found(self,_aws,_discover):
+        result=adie.onboarding_status(CFG)
+        self.assertFalse(result["onboarded"]); self.assertFalse(result["terraform_state_bucket_discovered"])
+        self.assertIsNone(result["company_role_arn"]); self.assertIsNone(result["terraform_state_bucket_name"])
+
+    # CLI wiring
+    def test_auto_bootstrap_company_cli_registered(self):
+        ns=adie.parser().parse_args(["auto-bootstrap-company"])
+        self.assertEqual(ns.cmd,"auto-bootstrap-company")
+        self.assertEqual(set(ns.patterns.split(",")),adie.EXECUTABLE_PATTERNS-{"company-bootstrap","terraform-state-bootstrap"})
+    def test_onboarding_status_cli_registered(self):
+        self.assertEqual(adie.parser().parse_args(["onboarding-status"]).cmd,"onboarding-status")
+
+    # Regression: prepare_tf_plan used to discard preflight's result entirely, so a
+    # SKIPPED_UNAVAILABLE check (the exact GIndustries/CallTheDriver symptom - "blocked
+    # by missing IAM permissions despite successful AWS authentication", no actionable
+    # signal) looked identical to ALLOWED. It must now be visible in the command's result.
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"preflight_permissions",return_value={"result":"SKIPPED_UNAVAILABLE","note":"no company role found - run auto-bootstrap-company or ask an administrator"})
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"verify_infra_inputs",return_value={})
+    @patch.object(adie,"verify_state_bucket")
+    @patch.object(adie,"check_changes",return_value=[])
+    def test_regression_prepare_tf_plan_surfaces_permission_check_instead_of_discarding_it(self,_cc,_vsb,_vii,tf_run,_preflight,_ident):
+        self.p.tf.mkdir(parents=True); (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        tf_run.return_value='{"resource_changes":[]}'
+        self.planned()
+        result=adie.prepare_tf_plan(self.p,CFG)
+        self.assertEqual(result["permission_check"]["result"],"SKIPPED_UNAVAILABLE")
+        self.assertIn("auto-bootstrap-company",result["permission_check"]["note"])
+
+    # Regression (existing-account workflow): an employee already ran `init` without a
+    # company_role_arn and got blocked. An administrator later runs company-bootstrap.
+    # Simply retrying the exact same command must auto-adopt the role and resume - no
+    # `update --company-role-arn`, no hand-edited IAM policy, no lock deadlock from the
+    # new sequential auto-adopt-then-dispatch locking in main().
+    @patch.object(adie,"assume_company_role",return_value={"AccessKeyId":"a","SecretAccessKey":"b","SessionToken":"c","Expiration":(adie.now()+dt.timedelta(hours=1)).isoformat()})
+    @patch.object(adie,"discover_company_role",return_value=ROLE_ARN)
+    @patch.object(adie,"preflight_permissions",return_value={"result":"ALLOWED"})
+    @patch.object(adie,"check_changes",return_value=[])
+    @patch.object(adie,"verify_state_bucket")
+    @patch.object(adie,"verify_infra_inputs",return_value={})
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"identity",return_value=IDENT)
+    def test_regression_existing_account_retry_auto_adopts_role_and_resumes_tf_plan(self,_ident,tf_run,_vii,_vsb,_cc,preflight,_discover,_assume):
+        self.p.tf.mkdir(parents=True); (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        tf_run.return_value='{"resource_changes":[]}'
+        self.planned()
+        captured=io.StringIO()
+        with redirect_stdout(captured):
+            rc=adie.main(["--project",str(self.root),"tf-plan"])
+        self.assertEqual(rc,0)
+        self.assertEqual(self.p.get("project.json")["company_role_arn"],self.ROLE_ARN)
+        self.assertEqual(preflight.call_args.args[0]["company_role_arn"],self.ROLE_ARN)
+
+    # Regression: GUIDED_ONLY fallthrough commands (no explicit dispatch branch) must
+    # stay zero-AWS-call even with auto-adopt now running before every other command.
+    def test_guided_only_fallthrough_cmds_never_touch_aws(self):
+        for cmd in adie.GUIDED_ONLY_FALLTHROUGH_CMDS:
+            with patch.object(adie,"aws") as mock:
+                self.assertEqual(adie.main(["--project",str(self.root),cmd]),0)
+                mock.assert_not_called()
 if __name__=="__main__": unittest.main()

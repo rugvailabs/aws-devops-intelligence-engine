@@ -21,7 +21,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc6"
+VERSION = "2.0.0-rc7"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -458,7 +458,8 @@ def preflight_permissions(cfg, pattern):
             if discovered:
                 note += f" A company deployment role already exists ({discovered}) - run `update --company-role-arn {discovered}` yourself to use it, no administrator action needed."
             else:
-                note += f" If deployment then fails on a permission error, ask your administrator to run: {company_bootstrap_request(cfg, pattern)}"
+                note += (f" No company role found yet. If this identity has administrative permissions itself, run "
+                         f"`auto-bootstrap-company --patterns {pattern}` to self-serve; otherwise ask your administrator to run: {company_bootstrap_request(cfg, pattern)}")
         return {"pattern": pattern, "checked_actions": actions, "result": "SKIPPED_UNAVAILABLE", "note": note}
     denied = sorted({r["EvalActionName"] for r in result.get("EvaluationResults", []) if r.get("EvalDecision") != "allowed"})
     # GIndustries gaps #4/#5: this used to only run when company_role_arn was set, so a
@@ -479,7 +480,8 @@ def preflight_permissions(cfg, pattern):
             if discovered:
                 guidance = f"a company deployment role already exists ({discovered}) - run `update --company-role-arn {discovered}` yourself to use it instead of this identity's own permissions, no administrator action needed"
             else:
-                guidance = f"the AWS identity's own attached/inline IAM policy is missing these - ask your administrator to run: {company_bootstrap_request(cfg, pattern)}"
+                guidance = (f"no company role found - if this identity has administrative permissions itself, run "
+                           f"`auto-bootstrap-company --patterns {pattern}` to self-serve; otherwise ask your administrator to run: {company_bootstrap_request(cfg, pattern)}")
         raise Refusal(f"Preflight refused: missing permission(s) for pattern {pattern!r}: {denied}. Contact your administrator - {guidance}.")
     return {"pattern": pattern, "checked_actions": actions, "result": "ALLOWED"}
 
@@ -535,6 +537,98 @@ def company_bootstrap_request(cfg, pattern):
             f"IAM role/user ARN company-bootstrap needs as --trusted-principal-arns (often an IAM "
             f"Identity Center permission set's generated role) - have them supply that underlying "
             f"role ARN, then run prepare-company-bootstrap with it and --patterns {pattern}")
+
+def maybe_adopt_company_role(p, cfg):
+    # Root-cause fix (GIndustries + CallTheDriver rc5 finding): company-bootstrap already
+    # existed, but nothing automatically "resumed" once an administrator ran it - an
+    # employee had to remember to come back and run `update --company-role-arn <arn>`
+    # themselves. This runs at the top of every project-scoped command (see main()), so
+    # simply re-running the exact command that failed picks up a newly-available role
+    # with zero employee action. Never overrides an explicitly-configured role; best-
+    # effort, never raises - a failed discovery just means "unchanged," not an error.
+    if cfg.get("company_role_arn"):
+        return cfg
+    discovered = discover_company_role(cfg)
+    if not discovered:
+        return cfg
+    updated = validate_config({**cfg, "company_role_arn": discovered})
+    p.save("project.json", updated)
+    # A saved plan's config_fingerprint binds it to the cfg that produced it (drift
+    # detection in assert_plan). Adopting a role doesn't change what's being deployed,
+    # only who's now authorized to execute it - without this, the very next command
+    # would hit "Project configuration changed: replan.", turning "auto-resume" back
+    # into a manual step and defeating the point of this fix.
+    try: plan = p.get("plan.json")
+    except Refusal: plan = None
+    if plan is not None: p.save("plan.json", {**plan, "config_fingerprint": fingerprint(updated)})
+    p.log("COMPANY_ROLE_AUTO_ADOPTED", role_arn=discovered)
+    return updated
+
+COMPANY_BOOTSTRAP_OPERATOR_ACTIONS = ["iam:CreatePolicy", "iam:CreateRole", "iam:PutRolePolicy",
+                                       "iam:TagPolicy", "iam:TagRole", "iam:GetPolicy", "iam:GetRole"]
+
+def can_self_bootstrap(cfg, boundary_actions):
+    # "If the authenticated identity already has sufficient administrative permissions,
+    # execute the authorized bootstrap automatically" - read-only iam:SimulatePrincipalPolicy
+    # check against what running company-bootstrap itself needs, plus everything the new
+    # boundary would grant (AWS itself refuses to create a permissions boundary wider than
+    # the creator's own effective permissions at apply time anyway - this just answers the
+    # question sooner, clearly). Fails CLOSED here, unlike preflight_permissions' fail-open:
+    # "can this identity self-serve" is the exact question being asked, so an inconclusive
+    # check must mean "no, ask an administrator," never "assume yes."
+    ident = identity(cfg)
+    actions = sorted(set(COMPANY_BOOTSTRAP_OPERATOR_ACTIONS) | set(boundary_actions))
+    try:
+        result = aws(cfg, "iam", "simulate-principal-policy", "--policy-source-arn", ident["arn"], "--action-names", *actions)
+    except Refusal:
+        return False
+    denied = {r["EvalActionName"] for r in result.get("EvaluationResults", []) if r.get("EvalDecision") != "allowed"}
+    return not denied
+
+def auto_bootstrap_company(p, cfg, patterns):
+    # "Execute the authorized bootstrap automatically" when this identity can self-serve -
+    # orchestrates PREPARATION up to the one mandatory, human-typed approval challenge,
+    # never past it. Collapses plan -> prepare-company-bootstrap -> tf-plan into one call
+    # so a sufficiently-privileged identity (often the same person who would otherwise be
+    # "the administrator") doesn't have to type three separate commands first. Refuses
+    # clearly, with the exact administrator request, if this identity cannot self-serve.
+    names = company_bootstrap_pattern_list(patterns)
+    actions = derive_boundary_actions(names)
+    ident = identity(cfg)
+    require(bool(PRINCIPAL_ARN.fullmatch(ident["arn"])),
+            "This identity's caller ARN is an assumed-role session, not a plain IAM role/user ARN - "
+            "auto-bootstrap needs a durable identity to trust, not a temporary session. Ask an "
+            f"administrator to run prepare-company-bootstrap with the underlying role/user ARN and --patterns {names[0]} instead.")
+    require(can_self_bootstrap(cfg, actions),
+            "This identity does not have sufficient permissions to self-serve company-bootstrap. "
+            f"Ask your administrator to run: {company_bootstrap_request(cfg, names[0])}")
+    require(not p.tf.exists(), "This project directory already has prepared Terraform; use a fresh, "
+            "dedicated project directory for company-bootstrap, same as any administrator-run pattern.")
+    plan_args = argparse.Namespace(pattern="company-bootstrap", estimate=0.0, priced_on=now().date().isoformat(),
+                                    source="https://calculator.aws/", assumptions="company-bootstrap creates no billable resources - IAM policy/role only.")
+    plan = plan_object(cfg, inspect(p.root), plan_args)
+    p.save("plan.json", plan); p.stage("PLANNED")
+    prepare_company_bootstrap(p, cfg, ident["arn"], ",".join(names))
+    return prepare_tf_plan(p, cfg)
+
+def onboarding_status(cfg):
+    # "Automatically detects whether the account and environment have completed ADIE
+    # onboarding" - read-only, informational only; never gates or changes anything itself.
+    role_arn = discover_company_role(cfg)
+    state_bucket = f"adie-{cfg['account_id']}-tfstate-{cfg['environment']}"
+    state_bucket_found = False
+    try:
+        aws(cfg, "s3api", "head-bucket", "--bucket", state_bucket, "--expected-bucket-owner", cfg["account_id"])
+        state_bucket_found = True
+    except Refusal:
+        state_bucket_found = False
+    return {"account_id": cfg["account_id"], "environment": cfg["environment"],
+            "company_role_discovered": bool(role_arn), "company_role_arn": role_arn,
+            "terraform_state_bucket_discovered": state_bucket_found,
+            "terraform_state_bucket_name": state_bucket if state_bucket_found else None,
+            "onboarded": bool(role_arn),
+            "note": "Read-only. 'onboarded' reflects whether a company deployment role was found - "
+                    "the permission-blocking prerequisite. The state bucket is separately needed only for staging/production."}
 
 def prepare_company_bootstrap(p, cfg, trusted_principal_arns, patterns):
     arns = trusted_principal_arn_list(trusted_principal_arns)
@@ -1123,7 +1217,12 @@ def verify_tf_inputs(p,cfg):
 
 def prepare_tf_plan(p,cfg):
     plan=assert_plan(p,cfg); ident=identity(cfg); pattern=plan["pattern"]; verify_infra_inputs(pattern,p,cfg)
-    preflight_permissions(cfg,pattern)
+    # Root-cause fix (GIndustries + CallTheDriver rc5 finding): preflight's result used
+    # to be discarded here - a SKIPPED_UNAVAILABLE check looked identical to ALLOWED to
+    # whoever ran tf-plan, since neither raised and neither was ever shown. Capture it
+    # and surface it in this command's own result, so "the check couldn't even run" is
+    # visible immediately, not silently treated as "permissions are fine."
+    permission_check=preflight_permissions(cfg,pattern)
     verify_state_bucket(cfg)
     tf_run(p,cfg,"init","-input=false","-no-color")
     tf_run(p,cfg,"validate","-no-color")
@@ -1133,7 +1232,8 @@ def prepare_tf_plan(p,cfg):
     changes=check_changes(doc,pattern_spec(pattern)["types"])
     record={"kind":"infra","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),"files":verify_infra_inputs(pattern,p,cfg),"plan_file_sha256":filehash(p.tf/"approved.tfplan"),"changes":changes,"cost":plan["cost"],"created":now().isoformat()}
     p.save("infra-review.json",record); p.stage("INFRA_REVIEW_READY")
-    return {"review":record,"fingerprint":fingerprint(record),"warning":"Inspect full plan in trusted terminal; local record is not authorization."}
+    return {"review":record,"fingerprint":fingerprint(record),"permission_check":permission_check,
+            "warning":"Inspect full plan in trusted terminal; local record is not authorization."}
 
 def safe_relative(p,root):
     rel=p.relative_to(root).as_posix()
@@ -2564,6 +2664,9 @@ def parser():
     # from the default employee-role boundary for the same least-privilege reason.
     x.add_argument("--patterns",default=",".join(sorted(EXECUTABLE_PATTERNS-{"company-bootstrap","terraform-state-bootstrap"})))
     sub.add_parser("prepare-terraform-state-bootstrap")
+    x=sub.add_parser("auto-bootstrap-company")
+    x.add_argument("--patterns",default=",".join(sorted(EXECUTABLE_PATTERNS-{"company-bootstrap","terraform-state-bootstrap"})))
+    sub.add_parser("onboarding-status")
     for cmd in ("prepare-stop","prepare-start","prepare-backup"): sub.add_parser(cmd)
     x=sub.add_parser("prepare-scale"); x.add_argument("--desired-count",type=int,default=None)
     x.add_argument("--desired-size",type=int,default=None); x.add_argument("--min-size",type=int,default=None); x.add_argument("--max-size",type=int,default=None)
@@ -2580,6 +2683,10 @@ def parser():
     x=sub.add_parser("compare"); x.add_argument("--target",required=True)
     x=sub.add_parser("check-credentials"); x.add_argument("--profile",required=True)
     return pa
+
+# Commands with no explicit dispatch branch below - they fall straight through to the
+# GUIDED_ONLY catch-all and must never make an AWS call (see test_guided_no_cloud_mutation).
+GUIDED_ONLY_FALLTHROUGH_CMDS = {"destroy", "logs", "optimize"}
 
 def main(argv=None):
     a=parser().parse_args(argv)
@@ -2598,7 +2705,18 @@ def main(argv=None):
             with p.lock(): result=update_config(p,a)
         elif a.cmd=="report": result=report(p)
         else:
-            c=resolve_company_session(p,p.config())
+            # Root-cause fix: auto-adopt a newly-available company role BEFORE every
+            # project-scoped command, not only at init - so simply re-running the exact
+            # command that failed on a permission error "automatically resumes" once an
+            # administrator (or a self-sufficient identity via auto-bootstrap-company)
+            # has provisioned the role. Zero employee action beyond retrying. Skipped for
+            # commands with no dispatch below (they fall straight to GUIDED_ONLY and must
+            # stay zero-AWS-call, same as before this fix - see test_guided_no_cloud_mutation).
+            if a.cmd in GUIDED_ONLY_FALLTHROUGH_CMDS:
+                c=p.config()
+            else:
+                with p.lock(): c=maybe_adopt_company_role(p,p.config())
+                c=resolve_company_session(p,c)
             if a.cmd=="discover":
                 with p.lock(): result=discover(p,c)
             elif a.cmd=="discover-network": result=discover_network(c)
@@ -2655,6 +2773,9 @@ def main(argv=None):
                 with p.lock(): result=prepare_company_bootstrap(p,c,a.trusted_principal_arns,a.patterns)
             elif a.cmd=="prepare-terraform-state-bootstrap":
                 with p.lock(): result=prepare_terraform_state_bootstrap(p,c)
+            elif a.cmd=="auto-bootstrap-company":
+                with p.lock(): result=auto_bootstrap_company(p,c,a.patterns)
+            elif a.cmd=="onboarding-status": result=onboarding_status(c)
             elif a.cmd=="tf-plan":
                 with p.lock(): result=prepare_tf_plan(p,c)
             elif a.cmd=="approve":
