@@ -2338,14 +2338,32 @@ class TestADIE(unittest.TestCase):
             outcome=adie._classify_apply_outcome(CFG,[],set(),set(),{"aws_s3_bucket.site"},False,False,2400)
         check.assert_called_once_with(CFG,"aws_s3_bucket","adie-123456789012-demo-development")
         self.assertIn("aws_s3_bucket.site",outcome["message"])
-    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
-    def test_classify_apply_outcome_unknown_type_falls_through_to_existing_logic(self,_res):
-        # aws_instance has no deterministic identifier (see RESOURCE_EXISTENCE_CHECKS'
-        # own comment) - "unknown_type" must not block the existing transient-retry path.
+    def test_classify_apply_outcome_unknown_type_never_auto_retries(self):
+        # Root-cause fix (remaining rc11 gap): aws_instance has no deterministic
+        # identifier (see RESOURCE_EXISTENCE_CHECKS' own comment), so its existence can
+        # never be conclusively verified - "unknown_type" used to fall through to the
+        # old apply_complete-based transient-retry path, which treats a MISSING
+        # completion event as proof nothing was created. That is the same false
+        # assumption behind the original kalanestham incident, one level removed.
+        # Automatic retry is only ever safe when absence is conclusively verified -
+        # never inferred from an event that simply didn't happen - so this must refuse,
+        # exactly like a confirmed "exists" does, even though the error text is
+        # transient-shaped and nothing reached apply_complete in this attempt.
         diagnostics=[{"summary":"ThrottlingException: Rate exceeded","detail":""}]
         with patch.object(adie,"resource_existence_status",return_value={"status":"unknown_type"}):
             outcome=adie._classify_apply_outcome(CFG,diagnostics,{"aws_instance.app"},set(),set(),False,False,2400)
-        self.assertEqual(outcome["status"],"transient_retryable")
+        self.assertNotEqual(outcome["status"],"transient_retryable")
+        self.assertFalse(outcome["retryable"])
+        self.assertIn("aws_instance.app",outcome["message"])
+        self.assertIn("cannot independently verify",outcome["message"])
+    def test_classify_apply_outcome_unknown_type_for_incomplete_resource_never_auto_retries(self):
+        # Same fix, via the other unconfirmed path: a resource stuck at "running" with
+        # no terminal event at all (the process died mid-create), not just apply_errored.
+        diagnostics=[{"summary":"RequestTimeout: empty result","detail":""}]
+        with patch.object(adie,"resource_existence_status",return_value={"status":"unknown_type"}):
+            outcome=adie._classify_apply_outcome(CFG,diagnostics,set(),set(),{"aws_instance.app"},False,False,2400)
+        self.assertFalse(outcome["retryable"])
+        self.assertIn("aws_instance.app",outcome["message"])
 
     # --- tf_apply_monitored: orchestration glue (Popen mocked; no real subprocess) ---
     def test_tf_apply_monitored_streams_progress_and_writes_checkpoint(self):
@@ -2419,6 +2437,21 @@ class TestADIE(unittest.TestCase):
                 adie.tf_apply_monitored(self.p,CFG,"approved.tfplan",timeout=60)
         self.assertEqual(popen.call_count,1)  # never retried
         check.assert_called_once_with(CFG,"aws_s3_bucket","adie-123456789012-demo-development")
+    def test_tf_apply_monitored_never_auto_retries_unverifiable_resource_type(self):
+        # Remaining rc11 gap, closed: the same incident shape, but for a resource type
+        # (EC2) with no existence checker at all. Before this fix, "unknown_type" fell
+        # through to the old apply_complete-based logic, which would have auto-retried
+        # here (transient-shaped error, nothing reached apply_complete) - exactly the
+        # unverified assumption this whole feature exists to eliminate.
+        lines=[json.dumps({"type":"apply_start","hook":{"resource":{"addr":"aws_instance.app"}}})+"\n",
+               json.dumps({"type":"apply_errored","hook":{"resource":{"addr":"aws_instance.app"}}})+"\n",
+               json.dumps({"type":"diagnostic","diagnostic":{"severity":"error","summary":"RequestTimeout: empty result"}})+"\n"]
+        proc=MagicMock(); proc.stdout=iter(lines); proc.pid=1; proc.returncode=1
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)), \
+             patch.object(adie.subprocess,"Popen",return_value=proc) as popen:
+            with self.assertRaisesRegex(adie.Refusal,"cannot independently verify"):
+                adie.tf_apply_monitored(self.p,CFG,"approved.tfplan",timeout=60)
+        self.assertEqual(popen.call_count,1)  # never retried
 
     # --- Resource existence verification: tri-state, never treats "inconclusive" as "safe" --
     @patch.object(adie,"aws")

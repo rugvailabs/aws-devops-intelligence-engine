@@ -24,7 +24,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc11"
+VERSION = "2.0.0-rc12"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -1754,8 +1754,9 @@ def _check_lightsail_instance_exists(cfg, name):
 # aws_apigatewayv2_api (CreateApi is not idempotent on name - a retry can wire up a
 # second, fully-functional duplicate API), aws_cloudfront_distribution and
 # aws_amplify_app (both have AWS-generated, not deterministic, IDs). For all of these,
-# "unknown_type" below correctly falls through to the existing apply_complete-based
-# retry logic unchanged - not improved by this fix, but not worsened either.
+# "unknown_type" below NEVER permits automatic retry (see _classify_apply_outcome) -
+# absence can only be conclusively verified for a type with a checker; a missing
+# completion event is never treated as proof nothing was created.
 RESOURCE_EXISTENCE_CHECKS = {
     "aws_s3_bucket": _check_s3_bucket_exists,
     "aws_iam_role": _check_iam_role_exists,
@@ -1828,8 +1829,24 @@ def _classify_apply_outcome(cfg, diagnostics, failed_resources, completed_resour
         for addr in sorted(unconfirmed):
             tf_type = addr.split("[")[0].split(".")[0]
             status = resource_existence_status(cfg, tf_type, name)
-            if status["status"] in ("not_found", "unknown_type"):
+            if status["status"] == "not_found":
                 continue
+            # Root-cause fix (remaining rc11 gap): "unknown_type" used to fall through
+            # to the old apply_complete-based retry logic below, which treats a MISSING
+            # completion event as proof nothing was created - that is precisely the
+            # false assumption behind the original kalanestham incident, just one level
+            # removed (now for resource types with no existence checker, like EC2,
+            # instead of one Terraform merely failed to confirm). Automatic retry is
+            # only ever safe when absence is CONCLUSIVELY verified, never inferred from
+            # an event that simply didn't happen - so this must block exactly like a
+            # confirmed "exists" or an inconclusive permission/check failure does below.
+            if status["status"] == "unknown_type":
+                return {"status": "failed", "retryable": False,
+                        "message": (f"{addr} is a resource type ADIE cannot independently verify the existence of, "
+                                     "and Terraform did not confirm whether it was actually created before this "
+                                     "error. A missing completion event is never treated as proof nothing was "
+                                     "created - refusing to retry automatically. Check the AWS console for this "
+                                     "resource yourself before reconciling (a fresh tf-plan, approve, provision).")}
             if status["status"] == "exists":
                 return {"status": "failed", "retryable": False,
                         "message": (f"AWS confirms {addr} (named {name}) already exists, even though Terraform "
