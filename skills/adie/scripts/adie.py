@@ -245,7 +245,8 @@ PATTERNS = {
         "types": {"aws_security_group", "aws_vpc_security_group_ingress_rule", "aws_vpc_security_group_egress_rule",
                   "aws_iam_role", "aws_iam_role_policy_attachment", "aws_iam_role_policy", "aws_iam_instance_profile", "aws_instance", "aws_eip",
                   "aws_s3_bucket", "aws_s3_bucket_public_access_block", "aws_s3_bucket_ownership_controls",
-                  "aws_s3_bucket_versioning", "aws_s3_bucket_server_side_encryption_configuration", "aws_ssm_document", "aws_ssm_parameter"},
+                  "aws_s3_bucket_versioning", "aws_s3_bucket_server_side_encryption_configuration", "aws_ssm_document", "aws_ssm_parameter",
+                  "aws_route53_record"},
         "files": {"main.tf", "deploy.sh.tpl", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
         "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
         "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
@@ -253,7 +254,8 @@ PATTERNS = {
                            "app_port": (port_number, int), "app_runtime": (ec2_runtime, str), "app_entrypoint": (ec2_entrypoint, str)},
         "opt_vars": {"instance_type": (str, str, "t3.micro"), "root_volume_size": (int, int, 20),
                      "secrets": (ecs_secret_names, list, ""), "secret_values": (ecs_secret_values, dict, ""),
-                     "db_endpoint": (str, str, ""), "db_name": (str, str, ""), "db_secret_arn": (secretsmanager_arn_or_empty, str, "")},
+                     "db_endpoint": (str, str, ""), "db_name": (str, str, ""), "db_secret_arn": (secretsmanager_arn_or_empty, str, ""),
+                     "domain_name": (str, str, ""), "hosted_zone_id": (str, str, "")},
         "outputs": ("instance_id", "public_ip", "security_group_id", "instance_role_arn", "artifact_bucket", "deploy_document_name"),
     },
     "lightsail": {
@@ -401,7 +403,7 @@ PATTERN_REQUIRED_ACTIONS = {
             "s3:CreateBucket", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
             "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutObject",
             "ssm:CreateDocument", "ssm:DescribeDocument", "ssm:AddTagsToResource", "ssm:SendCommand", "ssm:GetCommandInvocation",
-            "ssm:PutParameter"],
+            "ssm:PutParameter", "route53:ChangeResourceRecordSets", "route53:GetHostedZone", "route53:ListResourceRecordSets"],
     "lightsail": ["lightsail:CreateInstances", "lightsail:GetInstance", "lightsail:TagResource", "lightsail:OpenInstancePublicPorts",
                   "lightsail:AllocateStaticIp", "lightsail:AttachStaticIp", "lightsail:StopInstance", "lightsail:StartInstance",
                   "lightsail:CreateInstanceSnapshot", "lightsail:GetInstanceMetricData"],
@@ -2453,6 +2455,7 @@ def parser():
     x.add_argument("--app-port",type=int,required=True); x.add_argument("--app-runtime",choices=["node","python"],required=True)
     x.add_argument("--app-entrypoint",required=True); x.add_argument("--secrets-file",default="")
     x.add_argument("--link-database",default="")
+    x.add_argument("--domain-name",default=""); x.add_argument("--hosted-zone-id",default="")
     x=sub.add_parser("prepare-lightsail")
     x.add_argument("--bundle-id",default="nano_3_0"); x.add_argument("--blueprint-id",default="amazon_linux_2")
     x=sub.add_parser("prepare-amplify"); x.add_argument("--platform",default="WEB")
@@ -2543,7 +2546,7 @@ def main(argv=None):
                 db_link=resolve_database_link(a.link_database) if a.link_database else {"db_endpoint":"","db_name":"","db_secret_arn":""}
                 with p.lock(): result=prepare_infra("ec2",p,c,vpc_id=a.vpc_id,subnet_id=a.subnet_id,instance_type=a.instance_type,root_volume_size=a.root_volume_size,
                                                      app_port=a.app_port,app_runtime=a.app_runtime,app_entrypoint=a.app_entrypoint,
-                                                     secrets=secrets_text,secret_values=secrets_text,**db_link)
+                                                     secrets=secrets_text,secret_values=secrets_text,domain_name=a.domain_name,hosted_zone_id=a.hosted_zone_id,**db_link)
             elif a.cmd=="prepare-lightsail":
                 with p.lock(): result=prepare_infra("lightsail",p,c,bundle_id=a.bundle_id,blueprint_id=a.blueprint_id)
             elif a.cmd=="prepare-amplify":

@@ -81,6 +81,18 @@ variable "db_secret_arn" {
   type    = string
   default = ""
 }
+variable "domain_name" {
+  type    = string
+  default = ""
+}
+variable "hosted_zone_id" {
+  type    = string
+  default = ""
+}
+
+locals {
+  custom_domain = var.domain_name != "" && var.hosted_zone_id != ""
+}
 
 locals {
   runtime_check   = var.app_runtime == "node" ? "node" : "python3"
@@ -185,6 +197,21 @@ resource "aws_eip" "app" {
   lifecycle {
     prevent_destroy = true
   }
+}
+
+# DNS: a plain A record to the EIP (not an alias - there is no CloudFront/ALB target to
+# alias here). Inert unless both domain_name/hosted_zone_id are set, same opt-in shape
+# as the static pattern's own custom domain. HTTPS/TLS on a bare EC2 instance needs
+# either an ALB (a materially bigger infra addition) or a self-managed cert (Certbot,
+# with its own DNS-propagation-ordering and renewal concerns) - deliberately deferred
+# this round rather than automated half-reviewed; see docs/ARCHITECTURE.md.
+resource "aws_route53_record" "app" {
+  count   = local.custom_domain ? 1 : 0
+  zone_id = var.hosted_zone_id
+  name    = var.domain_name
+  type    = "A"
+  ttl     = 300
+  records = [aws_eip.app.public_ip]
 }
 
 # GIndustries gap #16/#17: app deployment onto EC2 was guided-only - this bucket holds

@@ -1257,6 +1257,21 @@ class TestADIE(unittest.TestCase):
         v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
         self.assertEqual(v["db_endpoint"],"db.example.internal:5432"); self.assertEqual(v["db_name"],"appdb")
 
+    def test_prepare_ec2_with_custom_domain_round_trip(self):
+        self.planned_ec2()
+        adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a",app_port=3000,app_runtime="node",app_entrypoint="server.js",
+                            domain_name="app.example.com",hosted_zone_id="Z123")
+        v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
+        self.assertEqual(v["domain_name"],"app.example.com"); self.assertEqual(v["hosted_zone_id"],"Z123")
+    def test_prepare_ec2_domain_vars_default_empty(self):
+        self.planned_ec2()
+        adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a",app_port=3000,app_runtime="node",app_entrypoint="server.js")
+        v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
+        self.assertEqual(v["domain_name"],""); self.assertEqual(v["hosted_zone_id"],"")
+    def test_ec2_domain_cli_flags_registered(self):
+        ns=adie.parser().parse_args(["prepare-ec2","--vpc-id","vpc-1","--subnet-id","subnet-a","--app-port","3000",
+                                      "--app-runtime","node","--app-entrypoint","server.js","--domain-name","app.example.com","--hosted-zone-id","Z123"])
+        self.assertEqual(ns.domain_name,"app.example.com"); self.assertEqual(ns.hosted_zone_id,"Z123")
     def test_run_ssm_deploy_bounded_polls_never_succeeding(self):
         with patch.object(adie,"aws") as aws, patch.object(adie.time,"sleep") as sleep:
             aws.side_effect=[{"Command":{"CommandId":"cmd-3"}}]+[{"Status":"InProgress"}]*adie.SSM_DEPLOY_MAX_POLLS
