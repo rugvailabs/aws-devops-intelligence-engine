@@ -3154,11 +3154,16 @@ class TestADIE(unittest.TestCase):
 
     # --- Permission preflight: PATTERN_REQUIRED_ACTIONS completeness ---------------
     def test_pattern_required_actions_covers_every_executable_pattern(self):
-        # company-bootstrap is exempt: preflight_permissions() checks whether an
-        # already-bootstrapped company role's boundary covers a product pattern - it
-        # isn't meaningful for bootstrapping the boundary itself, which the admin runs
-        # with their own direct AWS access, not a company_role_arn session.
-        self.assertEqual(set(adie.PATTERN_REQUIRED_ACTIONS),adie.EXECUTABLE_PATTERNS-{"company-bootstrap"})
+        # Confirmed live blocker, fixed: company-bootstrap used to be excluded here on
+        # the mistaken assumption that its own IAM permissions weren't meaningful to
+        # check, since the admin runs it with their own direct AWS access rather than a
+        # company_role_arn session. A real "terraform apply" against a live AWS account
+        # proved that assumption wrong - the admin's own identity can still lack a
+        # Terraform-provider-internal permission (iam:GetPolicyVersion, confirmed live)
+        # with zero warning beforehand, exactly the failure preflight_permissions exists
+        # to catch early for every other pattern. Every EXECUTABLE_PATTERNS entry now has
+        # a real, checked action list.
+        self.assertEqual(set(adie.PATTERN_REQUIRED_ACTIONS),adie.EXECUTABLE_PATTERNS)
     def test_tag_get_resources_covers_every_pattern_discover_needs_it_for(self):
         # GIndustries gap #3: discover() calls resourcegroupstaggingapi:GetResources for
         # every pattern, not just static - every non-empty action list must include it
@@ -3269,6 +3274,31 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(result["result"],"SKIPPED_UNAVAILABLE")
     def test_preflight_cli_registered(self):
         self.assertEqual(adie.parser().parse_args(["preflight"]).cmd,"preflight")
+    # Confirmed live blocker: company-bootstrap had no PATTERN_REQUIRED_ACTIONS entry at
+    # all, so its own IAM permissions were never declared or checked - this is the exact
+    # scenario that produced a real "terraform apply" failure against a live AWS account
+    # (reading aws_iam_policy.boundary back via GetPolicyVersion, AccessDenied).
+    def test_company_bootstrap_has_a_registered_action_list(self):
+        self.assertIn("company-bootstrap",adie.PATTERN_REQUIRED_ACTIONS)
+        self.assertTrue(adie.PATTERN_REQUIRED_ACTIONS["company-bootstrap"])
+    def test_company_bootstrap_actions_include_terraform_provider_policy_readback(self):
+        # iam:GetPolicyVersion confirmed live: the Terraform AWS provider reads an
+        # aws_iam_policy resource back (GetPolicy+GetPolicyVersion) right after
+        # CreatePolicy to populate computed state - the same "Terraform provider-
+        # internal call" class of gap already fixed for s3:ListBucket/HeadBucket.
+        for action in ("iam:GetPolicyVersion","iam:GetRolePolicy"):
+            self.assertIn(action,adie.PATTERN_REQUIRED_ACTIONS["company-bootstrap"])
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_preflight_permissions_now_actually_checks_company_bootstrap(self,aws,_ident):
+        aws.return_value={"EvaluationResults":[{"EvalActionName":"iam:GetPolicyVersion","EvalDecision":"explicitDeny"}]}
+        with self.assertRaisesRegex(adie.Refusal,"iam:GetPolicyVersion"):
+            adie.preflight_permissions(CFG,"company-bootstrap")
+    def test_can_self_bootstrap_operator_actions_include_policy_readback(self):
+        # Without this, can_self_bootstrap would report "yes, self-sufficient" for an
+        # identity that is about to fail exactly as this live incident did.
+        for action in ("iam:GetPolicyVersion","iam:GetRolePolicy"):
+            self.assertIn(action,adie.COMPANY_BOOTSTRAP_OPERATOR_ACTIONS)
     @patch.object(adie,"preflight_permissions",return_value={"result":"ALLOWED"})
     def test_preflight_cli_works_without_company_role_arn(self,preflight):
         self.planned()
@@ -3689,6 +3719,159 @@ class TestADIE(unittest.TestCase):
         self.assertTrue(self.p.p("infra-review.json").is_file())
         v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
         self.assertEqual(v["trusted_principal_arns"],[self.ADMIN_IDENT["arn"]])
+
+    # --- Confirmed gap: widening an already-provisioned company-bootstrap boundary --
+    POLICY_ARN="arn:aws:iam::123456789012:policy/adie-123456789012-company-bootstrap-development-boundary"
+    def _widen_inv(self):
+        return {"config":adie.fingerprint(CFG),"role_arn":self.ROLE_ARN,"boundary_policy_arn":self.POLICY_ARN}
+    def _widen_role_response(self):
+        return {"Role":{"Arn":self.ROLE_ARN,"PermissionsBoundary":{"PermissionsBoundaryArn":self.POLICY_ARN},
+                          "Tags":[{"Key":"ADIEProject","Value":"demo"},{"Key":"Environment","Value":"development"}]}}
+    def _widen_plan_and_inventory(self):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="company-bootstrap"))
+        self.p.save("plan.json",plan)
+        self.p.save("inventory.json",self._widen_inv())
+        return plan
+    def _widen_fake_aws(self,live_actions,simulate_denied=None):
+        def fake_aws(c,*cmd,**kw):
+            if cmd[:2]==("iam","get-role"): return self._widen_role_response()
+            if cmd[:2]==("iam","get-policy"): return {"Policy":{"DefaultVersionId":"v2"}}
+            if cmd[:2]==("iam","get-policy-version"):
+                return {"PolicyVersion":{"Document":adie._company_bootstrap_boundary_document(live_actions)}}
+            if cmd[:2]==("iam","simulate-principal-policy"):
+                denied=simulate_denied or []
+                requested=cmd[cmd.index("--action-names")+1:]
+                return {"EvaluationResults":[{"EvalActionName":a,"EvalDecision":"explicitDeny" if a in denied else "allowed"} for a in requested]}
+            if cmd[:2]==("iam","list-policy-versions"):
+                return {"Versions":[{"VersionId":"v1","IsDefaultVersion":False},{"VersionId":"v2","IsDefaultVersion":True}]}
+            if cmd[:2]==("iam","delete-policy-version"): return {}
+            if cmd[:2]==("iam","create-policy-version"): return {"PolicyVersion":{"VersionId":"v3"}}
+            if cmd[:2]==("iam","put-role-policy"): return {}
+            raise AssertionError("unexpected aws() call: "+str(cmd))
+        return fake_aws
+    def test_live_boundary_actions_reads_current_policy_document(self):
+        with patch.object(adie,"aws") as aws:
+            aws.side_effect=lambda c,*cmd,**kw:({"Policy":{"DefaultVersionId":"v2"}} if cmd[:2]==("iam","get-policy")
+                else {"PolicyVersion":{"Document":adie._company_bootstrap_boundary_document(["dynamodb:CreateTable"])}})
+            actions=adie._live_boundary_actions(CFG,self.POLICY_ARN)
+        self.assertEqual(actions,["dynamodb:CreateTable"])
+    def test_live_boundary_actions_handles_url_encoded_document_string(self):
+        encoded=adie.urllib.parse.quote(json.dumps(adie._company_bootstrap_boundary_document(["ecs:CreateCluster"])))
+        with patch.object(adie,"aws") as aws:
+            aws.side_effect=lambda c,*cmd,**kw:({"Policy":{"DefaultVersionId":"v2"}} if cmd[:2]==("iam","get-policy")
+                else {"PolicyVersion":{"Document":encoded}})
+            actions=adie._live_boundary_actions(CFG,self.POLICY_ARN)
+        self.assertEqual(actions,["ecs:CreateCluster"])
+    def test_company_bootstrap_boundary_document_abac_statement_matches_terraform_module(self):
+        # Locks the exact shape against the actual module text, not just against itself -
+        # a future edit to main.tf's ABAC statement without updating
+        # COMPANY_BOOTSTRAP_TAG_STATEMENT to match fails this test loudly instead of
+        # drifting silently (Python cannot read Terraform's own HCL to stay in sync
+        # automatically).
+        tf_text=(adie.ASSETS/"terraform/company-bootstrap/main.tf").read_text(encoding="utf-8")
+        m=re.search(r'Sid\s*=\s*"RequireOwnProjectTagWhenTagging".*?Action\s*=\s*\[(.*?)\]',tf_text,re.DOTALL)
+        self.assertIsNotNone(m,"Could not find the ABAC statement in main.tf - module shape changed.")
+        tf_actions=set(re.findall(r'"([a-zA-Z0-9]+:[A-Za-z0-9]+)"',m.group(1)))
+        self.assertEqual(tf_actions,set(adie.COMPANY_BOOTSTRAP_TAG_STATEMENT["Action"]))
+    def test_can_self_bootstrap_default_operator_actions_unchanged(self):
+        with patch.object(adie,"identity",return_value=self.ADMIN_IDENT), patch.object(adie,"aws") as aws:
+            aws.return_value={"EvaluationResults":[{"EvalActionName":a,"EvalDecision":"allowed"} for a in adie.COMPANY_BOOTSTRAP_OPERATOR_ACTIONS+["dynamodb:CreateTable"]]}
+            self.assertTrue(adie.can_self_bootstrap(CFG,["dynamodb:CreateTable"]))
+            checked=set(aws.call_args.args[aws.call_args.args.index("--action-names")+1:])
+        self.assertIn("iam:CreateRole",checked); self.assertNotIn("iam:CreatePolicyVersion",checked)
+    def test_can_self_bootstrap_widen_operator_actions_checks_the_right_set(self):
+        # rc20 fix (adversarial review caught this before any code shipped): widening
+        # never calls CreatePolicy/CreateRole - checking those instead of what the
+        # operation actually performs (CreatePolicyVersion/ListPolicyVersions/
+        # DeletePolicyVersion/PutRolePolicy) would validate the wrong permissions.
+        with patch.object(adie,"identity",return_value=self.ADMIN_IDENT), patch.object(adie,"aws") as aws:
+            aws.return_value={"EvaluationResults":[{"EvalActionName":a,"EvalDecision":"allowed"} for a in adie.WIDEN_BOUNDARY_OPERATOR_ACTIONS+["dynamodb:CreateTable"]]}
+            self.assertTrue(adie.can_self_bootstrap(CFG,["dynamodb:CreateTable"],operator_actions=adie.WIDEN_BOUNDARY_OPERATOR_ACTIONS))
+            checked=set(aws.call_args.args[aws.call_args.args.index("--action-names")+1:])
+        self.assertIn("iam:CreatePolicyVersion",checked); self.assertIn("iam:ListPolicyVersions",checked)
+        self.assertNotIn("iam:CreateRole",checked); self.assertNotIn("iam:CreatePolicy",checked)
+
+    @patch.object(adie,"identity",return_value=ADMIN_IDENT)
+    def test_prepare_widen_company_bootstrap_builds_combined_actions(self,_ident):
+        self._widen_plan_and_inventory()
+        with patch.object(adie,"aws",side_effect=self._widen_fake_aws(adie.PATTERN_REQUIRED_ACTIONS["dynamodb"])):
+            result=adie.prepare_widen_company_bootstrap(self.p,CFG,"ecs")
+        review=result["review"]
+        self.assertEqual(review["kind"],"widen-company-bootstrap")
+        self.assertEqual(review["additional_patterns"],["ecs"])
+        for a in adie.PATTERN_REQUIRED_ACTIONS["dynamodb"]: self.assertIn(a,review["boundary_actions"])
+        for a in adie.derive_boundary_actions(["ecs"]): self.assertIn(a,review["boundary_actions"])
+        self.assertTrue(self.p.p("widen-company-bootstrap-review.json").is_file())
+    @patch.object(adie,"identity",return_value=ADMIN_IDENT)
+    def test_prepare_widen_company_bootstrap_refuses_when_nothing_to_widen(self,_ident):
+        self._widen_plan_and_inventory()
+        # The live boundary already covers exactly what "ecs" would derive - requesting
+        # it again must refuse rather than produce a no-op review.
+        with patch.object(adie,"aws",side_effect=self._widen_fake_aws(adie.derive_boundary_actions(["ecs"]))):
+            with self.assertRaisesRegex(adie.Refusal,"nothing to widen"):
+                adie.prepare_widen_company_bootstrap(self.p,CFG,"ecs")
+    @patch.object(adie,"identity",return_value=IDENT)
+    def test_prepare_widen_company_bootstrap_refuses_insufficient_permissions(self,_ident):
+        # Privilege-escalation prevention, core case: an identity that cannot justify
+        # the FULL combined action set must never be allowed to widen the boundary,
+        # even partially.
+        self._widen_plan_and_inventory()
+        with patch.object(adie,"aws",side_effect=self._widen_fake_aws(adie.PATTERN_REQUIRED_ACTIONS["dynamodb"],
+                                                                        simulate_denied=["iam:CreatePolicyVersion"])):
+            with self.assertRaisesRegex(adie.Refusal,"does not have sufficient permissions to widen"):
+                adie.prepare_widen_company_bootstrap(self.p,CFG,"ecs")
+    @patch.object(adie,"identity",return_value=ADMIN_IDENT)
+    def test_prepare_widen_company_bootstrap_refuses_for_non_company_bootstrap_plan(self,_ident):
+        self.planned()  # a "static"-pattern plan, not company-bootstrap
+        with self.assertRaisesRegex(adie.Refusal,"Not a company-bootstrap project"):
+            adie.prepare_widen_company_bootstrap(self.p,CFG,"ecs")
+
+    @patch.object(adie,"identity",return_value=ADMIN_IDENT)
+    def test_widen_company_bootstrap_boundary_creates_new_version_and_updates_role_policy(self,_ident):
+        self._widen_plan_and_inventory()
+        with patch.object(adie,"aws",side_effect=self._widen_fake_aws(adie.PATTERN_REQUIRED_ACTIONS["dynamodb"])) as aws:
+            adie.prepare_widen_company_bootstrap(self.p,CFG,"ecs")
+            review=self.p.get("widen-company-bootstrap-review.json")
+            self.p.save("widen-company-bootstrap-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat(),"nonce":"x"})
+            result=adie.widen_company_bootstrap_boundary(self.p,CFG)
+        self.assertEqual(result["role_arn"],self.ROLE_ARN)
+        calls=[c.args[1:3] for c in aws.call_args_list]
+        self.assertIn(("iam","create-policy-version"),calls); self.assertIn(("iam","put-role-policy"),calls)
+        self.assertIn(("iam","delete-policy-version"),calls)  # old, non-default version pruned
+        self.assertNotIn(("iam","update-assume-role-policy"),calls)  # trust policy never touched
+        self.assertFalse(self.p.p("widen-company-bootstrap-approval.json").exists())  # consumed
+    @patch.object(adie,"identity",return_value=ADMIN_IDENT)
+    def test_widen_company_bootstrap_boundary_refuses_if_already_widened_since_approval(self,_ident):
+        self._widen_plan_and_inventory()
+        with patch.object(adie,"aws",side_effect=self._widen_fake_aws(adie.PATTERN_REQUIRED_ACTIONS["dynamodb"])):
+            adie.prepare_widen_company_bootstrap(self.p,CFG,"ecs")
+            review=self.p.get("widen-company-bootstrap-review.json")
+            self.p.save("widen-company-bootstrap-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat(),"nonce":"x"})
+        # Someone else already widened it to the full combined set between approve and execute.
+        already_combined=sorted(set(adie.PATTERN_REQUIRED_ACTIONS["dynamodb"])|set(adie.derive_boundary_actions(["ecs"])))
+        with patch.object(adie,"aws",side_effect=self._widen_fake_aws(already_combined)):
+            with self.assertRaisesRegex(adie.Refusal,"nothing left to do"):
+                adie.widen_company_bootstrap_boundary(self.p,CFG)
+    def test_widen_company_bootstrap_boundary_refuses_if_identity_changed(self):
+        self._widen_plan_and_inventory()
+        with patch.object(adie,"identity",return_value=self.ADMIN_IDENT), \
+             patch.object(adie,"aws",side_effect=self._widen_fake_aws(adie.PATTERN_REQUIRED_ACTIONS["dynamodb"])):
+            adie.prepare_widen_company_bootstrap(self.p,CFG,"ecs")
+            review=self.p.get("widen-company-bootstrap-review.json")
+            self.p.save("widen-company-bootstrap-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat(),"nonce":"x"})
+        with patch.object(adie,"identity",return_value=IDENT), \
+             patch.object(adie,"aws",side_effect=self._widen_fake_aws(adie.PATTERN_REQUIRED_ACTIONS["dynamodb"])):
+            with self.assertRaisesRegex(adie.Refusal,"Identity changed"):
+                adie.widen_company_bootstrap_boundary(self.p,CFG)
+
+    def test_prepare_widen_company_bootstrap_cli_registered(self):
+        ns=adie.parser().parse_args(["prepare-widen-company-bootstrap","--additional-patterns","ecs,lambda"])
+        self.assertEqual(ns.cmd,"prepare-widen-company-bootstrap"); self.assertEqual(ns.additional_patterns,"ecs,lambda")
+    def test_widen_company_bootstrap_cli_registered(self):
+        self.assertEqual(adie.parser().parse_args(["widen-company-bootstrap"]).cmd,"widen-company-bootstrap")
+    def test_approve_kind_choices_include_widen_company_bootstrap(self):
+        ns=adie.parser().parse_args(["approve","--kind","widen-company-bootstrap"])
+        self.assertEqual(ns.kind,"widen-company-bootstrap")
 
     # onboarding_status: read-only, never gates or mutates anything itself
     @patch.object(adie,"discover_company_role",return_value=ROLE_ARN)

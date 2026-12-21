@@ -22,10 +22,11 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc19"
+VERSION = "2.0.0-rc20"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -422,6 +423,19 @@ PATTERN_REQUIRED_ACTIONS = {
                   "lightsail:CreateInstanceSnapshot", "lightsail:GetInstanceMetricData"],
     "amplify": ["amplify:CreateApp", "amplify:TagResource", "amplify:GetApp"],
     "mongodb-atlas": [],
+    # Confirmed live blocker: this pattern had no entry here at all (fell through to the
+    # same SKIPPED_NOT_APPLICABLE path as mongodb-atlas's genuinely-empty one), so its own
+    # IAM permissions were never declared or checked by preflight_permissions at all.
+    # iam:GetPolicyVersion confirmed live: the Terraform AWS provider reads an
+    # aws_iam_policy resource back (GetPolicy + GetPolicyVersion) right after CreatePolicy
+    # to populate computed state - the exact "Terraform provider-internal call, not just
+    # what ADIE's own Python code invokes directly" class of gap already fixed twice this
+    # session (rc14 s3:ListBucket/HeadBucket, rc17's correction) for a different resource.
+    # iam:GetRolePolicy added proactively, same reasoning, NOT yet independently
+    # confirmed live - aws_iam_role_policy.deploy depends on aws_iam_policy.boundary, so
+    # Terraform's apply stopped before even attempting that resource; flagged, not assumed.
+    "company-bootstrap": ["iam:CreatePolicy", "iam:CreateRole", "iam:PutRolePolicy", "iam:TagPolicy", "iam:TagRole",
+                          "iam:GetPolicy", "iam:GetRole", "iam:GetPolicyVersion", "iam:GetRolePolicy"],
     "bedrock-access": ["iam:CreatePolicy", "iam:TagPolicy", "iam:GetPolicy"],
     "eks": ["eks:CreateCluster", "eks:DescribeCluster", "eks:TagResource", "eks:CreateNodegroup", "eks:DescribeNodegroup",
             "eks:UpdateNodegroupConfig", "iam:CreateRole", "iam:GetRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole",
@@ -781,9 +795,26 @@ def remove_secret(p, cfg, name):
     return {"status": "removed", "name": name}
 
 COMPANY_BOOTSTRAP_OPERATOR_ACTIONS = ["iam:CreatePolicy", "iam:CreateRole", "iam:PutRolePolicy",
-                                       "iam:TagPolicy", "iam:TagRole", "iam:GetPolicy", "iam:GetRole"]
+                                       "iam:TagPolicy", "iam:TagRole", "iam:GetPolicy", "iam:GetRole",
+                                       # Confirmed live: the Terraform AWS provider reads a policy back
+                                       # (GetPolicy+GetPolicyVersion) right after CreatePolicy - without
+                                       # this, can_self_bootstrap would have reported "yes, self-sufficient"
+                                       # for an identity that was about to hit exactly this failure.
+                                       # GetRolePolicy added proactively, same reasoning - not yet
+                                       # independently confirmed live (aws_iam_role_policy.deploy depends
+                                       # on aws_iam_policy.boundary, so apply never got that far).
+                                       "iam:GetPolicyVersion", "iam:GetRolePolicy"]
+# Widening an already-provisioned boundary (see widen_company_bootstrap_boundary below) never
+# calls CreatePolicy/CreateRole/TagPolicy/TagRole at all - it reads the live policy document,
+# prunes old versions, and creates a new default version plus the role's matching inline
+# policy. Checking the CREATE-time action set here would validate the wrong permissions
+# entirely - passing or failing based on actions this operation never performs, while never
+# confirming the identity actually has CreatePolicyVersion/ListPolicyVersions/
+# DeletePolicyVersion. A real gap an adversarial design review caught before any code shipped.
+WIDEN_BOUNDARY_OPERATOR_ACTIONS = ["iam:GetRole", "iam:GetPolicy", "iam:GetPolicyVersion", "iam:ListPolicyVersions",
+                                     "iam:DeletePolicyVersion", "iam:CreatePolicyVersion", "iam:PutRolePolicy"]
 
-def can_self_bootstrap(cfg, boundary_actions):
+def can_self_bootstrap(cfg, boundary_actions, operator_actions=COMPANY_BOOTSTRAP_OPERATOR_ACTIONS):
     # "If the authenticated identity already has sufficient administrative permissions,
     # execute the authorized bootstrap automatically" - read-only iam:SimulatePrincipalPolicy
     # check against what running company-bootstrap itself needs, plus everything the new
@@ -791,9 +822,12 @@ def can_self_bootstrap(cfg, boundary_actions):
     # the creator's own effective permissions at apply time anyway - this just answers the
     # question sooner, clearly). Fails CLOSED here, unlike preflight_permissions' fail-open:
     # "can this identity self-serve" is the exact question being asked, so an inconclusive
-    # check must mean "no, ask an administrator," never "assume yes."
+    # check must mean "no, ask an administrator," never "assume yes." operator_actions is the
+    # set of IAM actions the CALLING operation itself performs - defaults to the original
+    # create-time set for auto_bootstrap_company; widen_company_bootstrap_boundary passes its
+    # own (see WIDEN_BOUNDARY_OPERATOR_ACTIONS) since it performs entirely different IAM calls.
     ident = identity(cfg)
-    actions = sorted(set(COMPANY_BOOTSTRAP_OPERATOR_ACTIONS) | set(boundary_actions))
+    actions = sorted(set(operator_actions) | set(boundary_actions))
     try:
         result = aws(cfg, "iam", "simulate-principal-policy", "--policy-source-arn", ident["arn"], "--action-names", *actions)
     except Refusal:
@@ -2823,6 +2857,134 @@ def verify_company_bootstrap_inventory(p,cfg):
     require(tags.get("ADIEProject")==cfg["name"] and tags.get("Environment")==cfg["environment"],"Role tags mismatch.")
     return inv
 
+# --- Widening an already-provisioned company-bootstrap boundary -----------------
+# Confirmed gap: an administrator who already ran company-bootstrap for patterns A/B
+# has no automated way to extend that same role's boundary to cover pattern C later -
+# prepare_infra() refuses to re-run in the same .tf directory ("already exists; do not
+# overwrite"), and even in a fresh directory check_changes() hard-refuses any plan
+# containing an update action (only create/no-op ever allowed), which updating the
+# boundary policy's Action list structurally is. Fixed the same way this codebase
+# already handles every other out-of-band mutation that doesn't fit Terraform's
+# create-only plan model (stop/start/backup/scale/restore - prepare_lifecycle/
+# run_lifecycle): a new reviewed "kind" using direct AWS IAM calls with its own
+# mandatory human-typed approval, never touching Terraform's plan/apply/state at all.
+#
+# Known, accepted limitation: this bypasses Terraform, so this project's own Terraform
+# STATE for aws_iam_policy.boundary/aws_iam_role_policy.deploy becomes stale relative
+# to the live, now-wider policy. This is not a new exposure - a future attempt to
+# re-bootstrap from scratch would plan a `create` for the already-existing role/policy,
+# which _refuse_if_resources_not_confirmed_absent already catches ("already exists -
+# reconcile manually, e.g. a reviewed terraform import") - existing machinery, not
+# something this feature needs to separately solve.
+#
+# Widening only ever grows the live policy's own current action set - it never audits
+# or shrinks it. If the live policy already exceeds what ADIE's own PATTERN_REQUIRED_
+# ACTIONS registry would produce (a prior manual edit, drift, or bug), widening
+# preserves that excess rather than detecting it; this feature does not introduce that
+# access (anyone able to read/edit the live policy already has it independently), but
+# it is a named limitation, not a solved one.
+COMPANY_BOOTSTRAP_BOUNDARY_SID = "AllowRegisteredPatternActions"
+# Verbatim copy of company-bootstrap/main.tf's own second statement (Sid
+# RequireOwnProjectTagWhenTagging) - duplicated here only because Python cannot read
+# Terraform's own HCL. If that module's ABAC statement is ever edited, this constant
+# must be updated to match, or a widened policy would silently diverge from what a
+# fresh company-bootstrap would produce. test_widen_boundary_document_matches_terraform_
+# module_abac_statement locks the exact shape so a future module edit without a matching
+# test update fails loudly instead of drifting silently.
+COMPANY_BOOTSTRAP_TAG_STATEMENT = {
+    "Sid": "RequireOwnProjectTagWhenTagging", "Effect": "Allow",
+    "Action": ["ec2:CreateTags", "s3:PutBucketTagging", "dynamodb:TagResource", "ecs:TagResource",
+               "ecr:TagResource", "rds:AddTagsToResource", "lambda:TagResource", "cloudfront:TagResource",
+               "acm:AddTagsToCertificate", "eks:TagResource", "lightsail:TagResource", "amplify:TagResource",
+               "ssm:AddTagsToResource", "elasticloadbalancing:AddTags", "iam:TagRole", "iam:TagPolicy"],
+    "Resource": "*",
+    "Condition": {"StringEquals": {"aws:RequestTag/ADIEProject": "${aws:PrincipalTag/Project}",
+                                     "aws:RequestTag/Environment": "${aws:PrincipalTag/Environment}"}},
+}
+
+def _company_bootstrap_boundary_document(boundary_actions):
+    return {"Version": "2012-10-17", "Statement": [
+        {"Sid": COMPANY_BOOTSTRAP_BOUNDARY_SID, "Effect": "Allow", "Action": boundary_actions, "Resource": "*"},
+        COMPANY_BOOTSTRAP_TAG_STATEMENT,
+    ]}
+
+def _live_boundary_actions(cfg, policy_arn):
+    # Reads the CURRENTLY LIVE policy document directly from AWS - never trusts local
+    # state as ground truth for what the boundary actually grants right now, same
+    # discipline as resource_existence_status/verify_state_bucket elsewhere.
+    policy = aws(cfg, "iam", "get-policy", "--policy-arn", policy_arn).get("Policy", {})
+    version_id = policy.get("DefaultVersionId")
+    require(bool(version_id), "Could not determine the boundary policy's current version.")
+    version = aws(cfg, "iam", "get-policy-version", "--policy-arn", policy_arn, "--version-id", version_id).get("PolicyVersion", {})
+    doc = version.get("Document", {})
+    # Not independently verified live: whether the AWS CLI's JSON output for
+    # get-policy-version returns Document already parsed, or as a URL-encoded string -
+    # handled defensively either way rather than assumed.
+    if isinstance(doc, str): doc = json.loads(urllib.parse.unquote(doc))
+    stmt = next((s for s in doc.get("Statement", []) if s.get("Sid") == COMPANY_BOOTSTRAP_BOUNDARY_SID), None)
+    require(stmt is not None, "Could not find the expected boundary statement in the live policy document; reconcile manually.")
+    actions = stmt.get("Action", [])
+    return actions if isinstance(actions, list) else [actions]
+
+def _widen_boundary_plan(p, cfg, additional_patterns):
+    # Shared by prepare (early) and execute (authoritative, right before mutating) -
+    # both must compute the identical combined action set and re-run the identical
+    # fail-closed self-check against it, not just at one of the two points.
+    plan = assert_plan(p, cfg)
+    require(plan["pattern"] == "company-bootstrap", "Not a company-bootstrap project; nothing to widen.")
+    inv = verify_company_bootstrap_inventory(p, cfg)
+    live_actions = _live_boundary_actions(cfg, inv["boundary_policy_arn"])
+    new_names = company_bootstrap_pattern_list(additional_patterns)
+    combined = sorted(set(live_actions) | set(derive_boundary_actions(new_names)))
+    require(set(combined) != set(live_actions), "The boundary already covers every requested pattern; nothing to widen.")
+    require(can_self_bootstrap(cfg, combined, operator_actions=WIDEN_BOUNDARY_OPERATOR_ACTIONS),
+            "This identity does not have sufficient permissions to widen this boundary - ask an administrator "
+            f"with company-bootstrap operator permissions to run: widen-company-bootstrap --additional-patterns {','.join(new_names)}")
+    return plan, inv, new_names, combined
+
+def prepare_widen_company_bootstrap(p, cfg, additional_patterns):
+    plan, inv, new_names, combined = _widen_boundary_plan(p, cfg, additional_patterns)
+    ident = identity(cfg)
+    record = {"kind": "widen-company-bootstrap", "identity": ident, "config": fingerprint(cfg),
+              "architecture": fingerprint(plan), "inventory": fingerprint(inv), "pattern": "company-bootstrap",
+              "cost": {"estimate_usd": 0, "limit_usd": cfg["monthly_limit"], "priced_on": now().date().isoformat(),
+                       "source": "https://calculator.aws/", "assumptions": "Widening an IAM boundary creates no billable resources.",
+                       "warning": "Planning estimate, not a cap or verified bill."},
+              "additional_patterns": new_names, "boundary_actions": combined,
+              "role_arn": inv["role_arn"], "policy_arn": inv["boundary_policy_arn"], "created": now().isoformat()}
+    p.save("widen-company-bootstrap-review.json", record); p.stage("WIDEN_COMPANY_BOOTSTRAP_REVIEW_READY")
+    return {"review": record, "fingerprint": fingerprint(record)}
+
+def widen_company_bootstrap_boundary(p, cfg):
+    r = checked_review(p, cfg, "widen-company-bootstrap")
+    # Authoritative, right before the actual mutation - time may have passed since
+    # prepare/approve; re-derive everything fresh rather than trusting what was true
+    # then, mirroring provision()'s own defense-in-depth re-check of resource existence.
+    inv = verify_company_bootstrap_inventory(p, cfg)
+    require(r["inventory"] == fingerprint(inv), "Inventory changed since this was reviewed; prepare again.")
+    live_actions = _live_boundary_actions(cfg, inv["boundary_policy_arn"])
+    combined = sorted(set(live_actions) | set(derive_boundary_actions(r["additional_patterns"])))
+    require(set(combined) != set(live_actions), "Someone already widened this boundary to cover these patterns; nothing left to do.")
+    require(can_self_bootstrap(cfg, combined, operator_actions=WIDEN_BOUNDARY_OPERATOR_ACTIONS),
+            "This identity no longer has sufficient permissions to widen this boundary.")
+    consume(p, "widen-company-bootstrap"); p.stage("WIDENING_COMPANY_BOOTSTRAP_BOUNDARY")
+    doc = json.dumps(_company_bootstrap_boundary_document(combined))
+    policy_arn, role_name = inv["boundary_policy_arn"], inv["role_arn"].rsplit("/", 1)[-1]
+    # Prune non-default versions first - AWS hard-caps a managed policy at 5 versions
+    # total; without this, repeated widen operations would eventually fail outright.
+    # Old versions have no rollback purpose this codebase provides anyway.
+    for v in aws(cfg, "iam", "list-policy-versions", "--policy-arn", policy_arn).get("Versions", []):
+        if not v.get("IsDefaultVersion"):
+            aws(cfg, "iam", "delete-policy-version", "--policy-arn", policy_arn, "--version-id", v["VersionId"])
+    aws(cfg, "iam", "create-policy-version", "--policy-arn", policy_arn, "--policy-document", doc, "--set-as-default", json_result=False)
+    # The role's own inline policy is kept identical to its boundary on purpose (see
+    # company-bootstrap/main.tf's own comment) - effective permissions are always
+    # exactly the reviewed boundary, never wider, never narrower.
+    aws(cfg, "iam", "put-role-policy", "--role-name", role_name, "--policy-name", f"{role_name}-policy", "--policy-document", doc, json_result=False)
+    p.stage("COMPANY_BOOTSTRAP_BOUNDARY_WIDENED")
+    p.log("COMPANY_BOOTSTRAP_BOUNDARY_WIDENED", role_arn=inv["role_arn"], additional_patterns=r["additional_patterns"])
+    return {"role_arn": inv["role_arn"], "policy_arn": policy_arn, "boundary_actions": combined, "additional_patterns": r["additional_patterns"]}
+
 # Every executable pattern needs post-provision inventory verification; only some also have a
 # release/deploy/rollback lifecycle (S3 object sync vs. container rollout vs. function-code
 # update - different enough per pattern that forcing one generic function would hide, not
@@ -3654,6 +3816,8 @@ def parser():
     sub.add_parser("prepare-terraform-state-bootstrap")
     x=sub.add_parser("auto-bootstrap-company")
     x.add_argument("--patterns",default=",".join(sorted(EXECUTABLE_PATTERNS-{"company-bootstrap","terraform-state-bootstrap"})))
+    x=sub.add_parser("prepare-widen-company-bootstrap"); x.add_argument("--additional-patterns",required=True)
+    sub.add_parser("widen-company-bootstrap")
     sub.add_parser("onboarding-status")
     x=sub.add_parser("authorize-deployment"); x.add_argument("--branch",required=True); x.add_argument("--max-age-days",type=int,default=90)
     sub.add_parser("revoke-deployment-authorization")
@@ -3664,7 +3828,7 @@ def parser():
     x=sub.add_parser("prepare-restore"); x.add_argument("--snapshot-identifier",required=True); x.add_argument("--new-instance-identifier",required=True)
     x=sub.add_parser("prepare-release"); x.add_argument("--artifact",required=True)
     x=sub.add_parser("prepare-deploy"); x.add_argument("--artifact",required=True)
-    x=sub.add_parser("approve"); x.add_argument("--kind",choices=["infra","release","rollback","stop","start","backup","scale","restore","github-pr","deploy"],required=True)
+    x=sub.add_parser("approve"); x.add_argument("--kind",choices=["infra","release","rollback","stop","start","backup","scale","restore","github-pr","deploy","widen-company-bootstrap"],required=True)
     x=sub.add_parser("github-template"); x.add_argument("--role",required=True); x.add_argument("--artifact",required=True)
     x.add_argument("--auto-deploy",action="store_true",dest="auto_deploy")
     x=sub.add_parser("prepare-github-pr"); x.add_argument("--role",required=True); x.add_argument("--artifact",required=True)
@@ -3779,6 +3943,10 @@ def main(argv=None):
                 with p.lock(): result=prepare_terraform_state_bootstrap(p,c)
             elif a.cmd=="auto-bootstrap-company":
                 with p.lock(): result=auto_bootstrap_company(p,c,a.patterns)
+            elif a.cmd=="prepare-widen-company-bootstrap":
+                with p.lock(): result=prepare_widen_company_bootstrap(p,c,a.additional_patterns)
+            elif a.cmd=="widen-company-bootstrap":
+                with p.lock(): result=widen_company_bootstrap_boundary(p,c)
             elif a.cmd=="onboarding-status": result=onboarding_status(c)
             elif a.cmd=="authorize-deployment":
                 with p.lock(): result=authorize_deployment(p,c,a.branch,a.max_age_days)

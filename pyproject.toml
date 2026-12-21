@@ -1,6 +1,6 @@
 [project]
 name = "adie-devops"
-version = "2.0.0rc19"
+version = "2.0.0rc20"
 description = "Portable AWS DevOps intelligence skill and guarded local CLI"
 requires-python = ">=3.10"
 dependencies = []
