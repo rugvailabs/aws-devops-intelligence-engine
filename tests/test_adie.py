@@ -253,11 +253,12 @@ class TestADIE(unittest.TestCase):
         wf=Path(result["review_only"]).read_text()
         self.assertNotIn("@DOMAIN@",wf); self.assertNotIn("@ACCOUNT@",wf); self.assertIn("workflow_dispatch",wf); self.assertIn("test.cloudfront.net",wf)
         self.assertNotIn("--delete",wf); self.assertFalse((self.root/".github").exists())
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_mock_infra_provision(self, inv, tf, _, _tam):
+    def test_mock_infra_provision(self, inv, tf, _, _tam, _res):
         plan=self.planned(); adie.prepare_static(self.p,CFG,False)
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
         doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
@@ -527,11 +528,12 @@ class TestADIE(unittest.TestCase):
         self.assertNotIn("topsecretcliflow",captured.getvalue())
         v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
         self.assertEqual(v["secret_values"],{"DB_PASSWORD":"topsecretcliflow"})
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_ecs_mock_infra_provision(self, inv, tf, _, _tam):
+    def test_ecs_mock_infra_provision(self, inv, tf, _, _tam, _res):
         plan=self.planned_ecs()
         adie.prepare_infra("ecs",self.p,CFG,vpc_id="vpc-1",public_subnet_ids="subnet-a,subnet-b",private_subnet_ids="subnet-c,subnet-d")
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -680,11 +682,12 @@ class TestADIE(unittest.TestCase):
         ns=pa.parse_args(["prepare-dynamodb","--hash-key","pk"])
         self.assertEqual(ns.hash_key,"pk"); self.assertEqual(ns.hash_key_type,"S"); self.assertEqual(ns.range_key,"")
         self.assertEqual(pa.parse_args(["plan","--pattern","dynamodb","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"dynamodb")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_dynamodb_mock_infra_provision(self, inv, tf, _, _tam):
+    def test_dynamodb_mock_infra_provision(self, inv, tf, _, _tam, _res):
         plan=self.planned_ddb()
         adie.prepare_infra("dynamodb",self.p,CFG,hash_key="pk")
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -730,11 +733,12 @@ class TestADIE(unittest.TestCase):
         ns=pa.parse_args(["prepare-rds-postgres","--vpc-id","vpc-1","--private-subnet-ids","a,b","--app-security-group-id","sg-1","--db-name","appdb"])
         self.assertEqual(ns.db_name,"appdb"); self.assertEqual(ns.engine_version,"16"); self.assertEqual(ns.allocated_storage,20)
         self.assertEqual(pa.parse_args(["plan","--pattern","rds-postgres","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"rds-postgres")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_rds_postgres_mock_infra_provision(self, inv, tf, _, _tam):
+    def test_rds_postgres_mock_infra_provision(self, inv, tf, _, _tam, _res):
         plan=self.planned_rds()
         adie.prepare_infra("rds-postgres",self.p,CFG,vpc_id="vpc-1",private_subnet_ids="subnet-a,subnet-b",
                             app_security_group_id="sg-app",db_name="appdb")
@@ -770,11 +774,12 @@ class TestADIE(unittest.TestCase):
         ns=pa.parse_args(["prepare-lambda"])
         self.assertEqual(ns.runtime,"python3.13"); self.assertEqual(ns.memory_size,256)
         self.assertEqual(pa.parse_args(["plan","--pattern","lambda","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"lambda")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_lambda_mock_infra_provision(self, inv, tf, _, _tam):
+    def test_lambda_mock_infra_provision(self, inv, tf, _, _tam, _res):
         plan=self.planned_lambda()
         adie.prepare_infra("lambda",self.p,CFG)
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1078,11 +1083,12 @@ class TestADIE(unittest.TestCase):
         ns=adie.parser().parse_args(["prepare-github-oidc","--repository","example/demo","--github-environment","production","--policy-file","policy.json"])
         self.assertEqual(ns.repository,"example/demo"); self.assertEqual(ns.github_environment,"production")
         self.assertEqual(adie.parser().parse_args(["plan","--pattern","github-oidc","--estimate","0","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"github-oidc")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_github_oidc_mock_infra_provision(self, inv, tf, _, _tam):
+    def test_github_oidc_mock_infra_provision(self, inv, tf, _, _tam, _res):
         plan=self.planned_oidc()
         adie.prepare_infra("github-oidc",self.p,CFG,repository="example/demo",github_environment="production",policy_json=self.SAFE_POLICY)
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1147,11 +1153,12 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(ns.instance_type,"t3.micro"); self.assertEqual(ns.root_volume_size,20)
         self.assertEqual(ns.app_port,3000); self.assertEqual(ns.app_runtime,"node"); self.assertEqual(ns.app_entrypoint,"server.js")
         self.assertEqual(adie.parser().parse_args(["plan","--pattern","ec2","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"ec2")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_ec2_mock_infra_provision(self, inv, tf, _, _tam):
+    def test_ec2_mock_infra_provision(self, inv, tf, _, _tam, _res):
         plan=self.planned_ec2()
         adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a",app_port=3000,app_runtime="node",app_entrypoint="server.js")
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1347,11 +1354,12 @@ class TestADIE(unittest.TestCase):
         ns=adie.parser().parse_args(["prepare-lightsail"])
         self.assertEqual(ns.bundle_id,"nano_3_0"); self.assertEqual(ns.blueprint_id,"amazon_linux_2")
         self.assertEqual(adie.parser().parse_args(["plan","--pattern","lightsail","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"lightsail")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_lightsail_mock_infra_provision(self, inv, tf, _, _tam):
+    def test_lightsail_mock_infra_provision(self, inv, tf, _, _tam, _res):
         plan=self.planned_lightsail()
         adie.prepare_infra("lightsail",self.p,CFG)
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1391,11 +1399,12 @@ class TestADIE(unittest.TestCase):
         ns=adie.parser().parse_args(["prepare-amplify"])
         self.assertEqual(ns.platform,"WEB")
         self.assertEqual(adie.parser().parse_args(["plan","--pattern","amplify","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"amplify")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_amplify_mock_infra_provision(self, inv, tf, _, _tam):
+    def test_amplify_mock_infra_provision(self, inv, tf, _, _tam, _res):
         plan=self.planned_amplify()
         adie.prepare_infra("amplify",self.p,CFG)
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1469,11 +1478,12 @@ class TestADIE(unittest.TestCase):
 
     # --- End-to-end regression for the bug itself: provision() must not crash on the real,
     # unmocked verify_inventory() dispatch for an infra-only pattern. ------------------
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"aws")
-    def test_dynamodb_provision_end_to_end_real_verify(self, aws, tf, _, _tam):
+    def test_dynamodb_provision_end_to_end_real_verify(self, aws, tf, _, _tam, _res):
         plan=self.planned_ddb()
         adie.prepare_infra("dynamodb",self.p,CFG,hash_key="pk")
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1524,10 +1534,11 @@ class TestADIE(unittest.TestCase):
         ns=adie.parser().parse_args(["prepare-mongodb-atlas","--org-id","a"*24,"--atlas-region","ap-south-1","--allowed-cidr","203.0.113.0/24"])
         self.assertEqual(ns.db_username,"adie_admin")
         self.assertEqual(adie.parser().parse_args(["plan","--pattern","mongodb-atlas","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"mongodb-atlas")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
-    def test_mongodb_atlas_mock_infra_provision(self, tf, _, _tam):
+    def test_mongodb_atlas_mock_infra_provision(self, tf, _, _tam, _res):
         plan=self.planned_atlas()
         adie.prepare_infra("mongodb-atlas",self.p,CFG,org_id="a"*24,atlas_region="ap-south-1",allowed_cidr="203.0.113.0/24")
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1576,10 +1587,11 @@ class TestADIE(unittest.TestCase):
             aws.return_value={"Policy":{"Arn":"arn:aws:iam::123456789012:policy/x",
                 "Tags":[{"Key":"ADIEProject","Value":"demo"},{"Key":"Environment","Value":"development"}]}}
             adie.verify_bedrock_access_inventory(self.p,CFG)
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
-    def test_bedrock_mock_infra_provision(self, tf, _, _tam):
+    def test_bedrock_mock_infra_provision(self, tf, _, _tam, _res):
         plan=self.planned_bedrock()
         adie.prepare_infra("bedrock-access",self.p,CFG,model_ids="anthropic.claude-3-5-sonnet-20241022-v2:0")
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1637,10 +1649,11 @@ class TestADIE(unittest.TestCase):
                                           "tags":{"ADIEProject":"demo","Environment":"development"}}},
                               {"nodegroup":{"status":"ACTIVE"}}]
             adie.verify_eks_inventory(self.p,CFG)
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
-    def test_eks_mock_infra_provision(self, tf, _, _tam):
+    def test_eks_mock_infra_provision(self, tf, _, _tam, _res):
         plan=self.planned_eks()
         adie.prepare_infra("eks",self.p,CFG,subnet_ids="subnet-aaa,subnet-bbb",
                             cluster_endpoint_public_access_cidrs="203.0.113.0/24")
@@ -2491,6 +2504,62 @@ class TestADIE(unittest.TestCase):
         aws.return_value=MagicMock(returncode=0,stdout=json.dumps({"clusters":[]}),stderr="")
         self.assertEqual(adie._check_ecs_cluster_exists(CFG,"x")["status"],"not_found")
 
+    # --- Root-cause fix (kalanestham, manual resume path): tf-plan -> approve ->
+    # provision must never recreate a resource AWS already has, not just the automatic
+    # in-process retry loop. A fresh plan only ever reflects Terraform's own state,
+    # which is exactly what a prior ambiguous apply can leave out of sync with reality.
+    def test_refuse_if_resources_not_confirmed_absent_empty_set_is_safe(self):
+        self.assertIsNone(adie._refuse_if_resources_not_confirmed_absent(CFG,set()))
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
+    def test_refuse_if_resources_not_confirmed_absent_passes_when_conclusively_absent(self,_res):
+        self.assertIsNone(adie._refuse_if_resources_not_confirmed_absent(CFG,{"aws_s3_bucket.site"}))
+    def test_refuse_if_resources_not_confirmed_absent_blocks_on_every_other_status(self):
+        for status in ("exists","owned_by_other","permission_denied","check_failed","unknown_type"):
+            with patch.object(adie,"resource_existence_status",return_value={"status":status}):
+                message=adie._refuse_if_resources_not_confirmed_absent(CFG,{"aws_s3_bucket.site"})
+            self.assertIsNotNone(message,status); self.assertIn("aws_s3_bucket.site",message,status)
+    @patch.object(adie,"resource_existence_status")
+    def test_refuse_if_resources_not_confirmed_absent_derives_type_and_name(self,check):
+        check.return_value={"status":"not_found"}
+        adie._refuse_if_resources_not_confirmed_absent(CFG,{"aws_s3_bucket.site"})
+        check.assert_called_once_with(CFG,"aws_s3_bucket","adie-123456789012-demo-development")
+
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"preflight_permissions",return_value={"result":"ALLOWED"})
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"verify_infra_inputs",return_value={})
+    @patch.object(adie,"verify_state_bucket")
+    def test_prepare_tf_plan_refuses_when_aws_already_has_a_planned_create(self,_vsb,_vii,tf_run,_pf,_ident):
+        # The exact resume scenario: a prior ambiguous apply left AWS with the bucket
+        # but Terraform's state never recorded it, so a brand-new plan sees a clean
+        # "create" - this must be caught before a human ever gets to type an approval.
+        self.p.tf.mkdir(parents=True); (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
+        tf_run.return_value=json.dumps(doc)
+        self.planned()
+        with patch.object(adie,"resource_existence_status",return_value={"status":"exists"}) as check:
+            with self.assertRaisesRegex(adie.Refusal,"already exists"):
+                adie.prepare_tf_plan(self.p,CFG)
+        check.assert_called_once_with(CFG,"aws_s3_bucket","adie-123456789012-demo-development")
+        self.assertFalse(self.p.p("infra-review.json").exists())  # never even built the review
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"tf_run")
+    def test_provision_refuses_when_aws_already_has_an_approved_create(self,tf_run,_ident):
+        # Defense in depth: the same check runs again, authoritatively, right before
+        # the actual mutating apply call - independent of whatever prepare_tf_plan saw.
+        plan=self.planned(); adie.prepare_static(self.p,CFG,False)
+        binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
+        review={"kind":"infra","identity":IDENT,"config":adie.fingerprint(CFG),"architecture":adie.fingerprint(plan),
+                "files":adie.verify_tf_inputs(self.p,CFG),"plan_file_sha256":adie.filehash(binary),
+                "changes":["aws_s3_bucket.site"],"cost":plan["cost"]}
+        self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
+        tf_run.return_value=json.dumps(doc)
+        with patch.object(adie,"resource_existence_status",return_value={"status":"exists"}):
+            with self.assertRaisesRegex(adie.Refusal,"already exists"):
+                adie.provision(self.p,CFG)
+        self.assertTrue(self.p.p("infra-approval.json").exists())  # never consumed - nothing was attempted
+
     # --- Bounded failure recovery: narrow transient-error retry --------------------
     def test_run_retries_transient_aws_error_then_succeeds(self):
         failure=subprocess.CompletedProcess(args=["aws"],returncode=255,stdout="",stderr="An error occurred (ThrottlingException)")
@@ -2531,10 +2600,11 @@ class TestADIE(unittest.TestCase):
         self.assertTrue(run.call_args.kwargs.get("retry_transient"))
 
     # --- Bounded failure recovery: clear resume guidance after a partial apply -----
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
-    def test_provision_partial_apply_failure_includes_resume_guidance(self, tf_run, _, tam):
+    def test_provision_partial_apply_failure_includes_resume_guidance(self, tf_run, _, tam, _res):
         plan=self.planned(); adie.prepare_static(self.p,CFG,False)
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
         doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
@@ -3013,9 +3083,10 @@ class TestADIE(unittest.TestCase):
         preflight.assert_called_once_with(CFG,"static")
 
     # --- Deploy collapse: one review/approval covering infra + initial release ----
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
-    def test_prepare_deploy_static_builds_combined_review(self, tf_run, _):
+    def test_prepare_deploy_static_builds_combined_review(self, tf_run, _, _res):
         self.planned(); adie.prepare_static(self.p,CFG,False)
         (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
         doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
@@ -3032,9 +3103,10 @@ class TestADIE(unittest.TestCase):
         self.p.save("plan.json",plan)
         with self.assertRaisesRegex(adie.Refusal,"no release step"):
             adie.prepare_deploy(self.p,CFG,"public")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
-    def test_prepare_deploy_ecs_validates_digest_shape_no_files(self, tf_run, _):
+    def test_prepare_deploy_ecs_validates_digest_shape_no_files(self, tf_run, _, _res):
         plan=adie.plan_object(CFG,adie.inspect(ROOT/"examples/mern"),args(pattern="ecs"))
         self.p.save("plan.json",plan)
         adie.prepare_infra("ecs",self.p,CFG,vpc_id="vpc-1",public_subnet_ids="a",private_subnet_ids="b")
@@ -3043,9 +3115,10 @@ class TestADIE(unittest.TestCase):
         tf_run.side_effect=["","","",json.dumps(doc)]
         review=adie.prepare_deploy(self.p,CFG,"sha256:"+"a"*64)["review"]
         self.assertEqual(review["artifact"],"sha256:"+"a"*64); self.assertEqual(review["files"],{})
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
-    def test_prepare_deploy_ecs_refuses_mutable_tag(self, tf_run, _):
+    def test_prepare_deploy_ecs_refuses_mutable_tag(self, tf_run, _, _res):
         plan=adie.plan_object(CFG,adie.inspect(ROOT/"examples/mern"),args(pattern="ecs"))
         self.p.save("plan.json",plan)
         adie.prepare_infra("ecs",self.p,CFG,vpc_id="vpc-1",public_subnet_ids="a",private_subnet_ids="b")
@@ -3056,9 +3129,10 @@ class TestADIE(unittest.TestCase):
             adie.prepare_deploy(self.p,CFG,"latest")
 
     # --- Deploy collapse: approve synthesizes the infra approval immediately ------
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
-    def test_approve_deploy_synthesizes_infra_approval(self, tf_run, _):
+    def test_approve_deploy_synthesizes_infra_approval(self, tf_run, _, _res):
         self.planned(); adie.prepare_static(self.p,CFG,False)
         (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
         doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
@@ -3071,9 +3145,10 @@ class TestADIE(unittest.TestCase):
         infra_review=self.p.get("infra-review.json")
         self.assertEqual(self.p.get("infra-approval.json")["review"],adie.fingerprint(infra_review))
         self.assertFalse(self.p.p("release-approval.json").exists())
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
-    def test_approve_deploy_refuses_if_infra_review_changed(self, tf_run, _):
+    def test_approve_deploy_refuses_if_infra_review_changed(self, tf_run, _, _res):
         self.planned(); adie.prepare_static(self.p,CFG,False)
         (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
         doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
@@ -3087,13 +3162,14 @@ class TestADIE(unittest.TestCase):
                 adie.approve(self.p,CFG,"deploy")
 
     # --- Deploy collapse: full round trip, exactly one human challenge ------------
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"verify_inventory")
     @patch.object(adie,"tf_run")
     @patch.object(adie,"aws")
     @patch.object(adie.urllib.request,"urlopen")
-    def test_deploy_all_full_round_trip_static_one_approval(self, urlopen, aws, tf_run, verify_inv, _, _tam):
+    def test_deploy_all_full_round_trip_static_one_approval(self, urlopen, aws, tf_run, verify_inv, _, _tam, _res):
         self.planned(); adie.prepare_static(self.p,CFG,False)
         (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
         doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
@@ -3120,10 +3196,11 @@ class TestADIE(unittest.TestCase):
         self.assertFalse(self.p.p("infra-approval.json").exists())
         self.assertFalse(self.p.p("release-approval.json").exists())
         self.assertEqual(adie.read_json(self.p.p("state.json"))["stage"],"DEPLOYED_FULL")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"verify_inventory")
     @patch.object(adie,"tf_run")
-    def test_deploy_all_refuses_drifted_artifact_before_provisioning(self, tf_run, verify_inv, _):
+    def test_deploy_all_refuses_drifted_artifact_before_provisioning(self, tf_run, verify_inv, _, _res):
         self.planned(); adie.prepare_static(self.p,CFG,False)
         (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
         doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
@@ -3258,11 +3335,12 @@ class TestADIE(unittest.TestCase):
         cfg,_=self.planned_terraform_state_bootstrap(environment="production")
         adie.prepare_terraform_state_bootstrap(self.p,cfg)
         self.assertFalse((self.p.tf/"backend.tf").exists())
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
     @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_terraform_state_bootstrap_mock_infra_provision(self, inv, tf, _, _tam):
+    def test_terraform_state_bootstrap_mock_infra_provision(self, inv, tf, _, _tam, _res):
         cfg,plan=self.planned_terraform_state_bootstrap()
         adie.prepare_terraform_state_bootstrap(self.p,cfg)
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")

@@ -24,7 +24,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc12"
+VERSION = "2.0.0-rc13"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -1375,6 +1375,15 @@ def prepare_tf_plan(p,cfg):
     filehash(p.tf/"approved.tfplan")
     doc=json.loads(tf_run(p,cfg,"show","-json","approved.tfplan"))
     changes=check_changes(doc,pattern_spec(pattern)["types"])
+    # Root-cause fix (kalanestham, manual resume path): check_changes() above only ever
+    # confirms Terraform's OWN state has no record of these resources yet - it says
+    # nothing about whether AWS already does, which is exactly what a prior ambiguous
+    # apply (AWS created it, Terraform's state never recorded it) leaves out of sync.
+    # Catch this here, before a human ever types an approval for a plan that would be
+    # refused anyway - provision() re-verifies this again, authoritatively, right before
+    # the actual apply, so this is early friendly feedback, not the only guard.
+    refusal=_refuse_if_resources_not_confirmed_absent(cfg,set(changes))
+    require(refusal is None,refusal or "")
     record={"kind":"infra","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),"files":verify_infra_inputs(pattern,p,cfg),"plan_file_sha256":filehash(p.tf/"approved.tfplan"),"changes":changes,"cost":plan["cost"],"created":now().isoformat()}
     p.save("infra-review.json",record); p.stage("INFRA_REVIEW_READY")
     return {"review":record,"fingerprint":fingerprint(record),"permission_check":permission_check,
@@ -1775,6 +1784,47 @@ def resource_existence_status(cfg, tf_type, name):
     if checker is None: return {"status": "unknown_type"}
     return checker(cfg, name)
 
+def _refuse_if_resources_not_confirmed_absent(cfg, addresses):
+    # Shared by _classify_apply_outcome (reactive - checked after an apply attempt
+    # already left these resources unconfirmed) and prepare_tf_plan/provision
+    # (proactive - checked before every single apply attempt, including a fresh "tf-plan
+    # -> approve -> provision" resume cycle after PROVISION_RECONCILE_REQUIRED, which has
+    # no memory of what a prior attempt already did and reads only Terraform's own
+    # state). check_changes() already refuses anything but a clean "create" action, which
+    # just means TERRAFORM's state has no record of the resource yet - it says nothing
+    # about whether AWS already does, which is exactly what a prior ambiguous apply can
+    # leave out of sync. Returns None only when every address is conclusively verified
+    # absent in AWS (safe to proceed); otherwise a ready-to-raise message. The only
+    # status that ever returns None is a conclusively verified "not_found" - every other
+    # outcome, including "unknown_type", means never create this automatically.
+    if not addresses: return None
+    name = f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
+    for addr in sorted(addresses):
+        tf_type = addr.split("[")[0].split(".")[0]
+        status = resource_existence_status(cfg, tf_type, name)
+        if status["status"] == "not_found":
+            continue
+        if status["status"] == "unknown_type":
+            return (f"{addr} is a resource type ADIE cannot independently verify the existence of. Terraform's own "
+                     "state - or a missing completion event from a prior attempt - is never treated as proof "
+                     "nothing was created in AWS; check the AWS console for this resource yourself before "
+                     "continuing.")
+        if status["status"] == "exists":
+            return (f"AWS confirms {addr} (named {name}) already exists - refusing to create it again "
+                     "automatically. An administrator must reconcile Terraform state manually (e.g. a reviewed "
+                     "terraform import) before continuing; ADIE does not do this automatically.")
+        if status["status"] == "owned_by_other":
+            return (f"A resource matching the expected name for {addr} ({name}) exists in AWS but is not tagged "
+                     "as belonging to this project/environment - refusing to proceed automatically. Confirm with "
+                     "an administrator what this resource actually is before continuing.")
+        if status["status"] == "permission_denied":
+            return (f"Could not verify whether {addr} already exists in AWS - this identity lacks permission to "
+                     "check. An inconclusive result is never treated as \"safe\"; ask your administrator to grant "
+                     "the missing read-only permission, then retry.")
+        return (f"Could not verify whether {addr} already exists in AWS due to an unexpected error during the "
+                 "check. Refusing to proceed automatically; reconcile manually before continuing.")
+    return None
+
 def _parse_apply_line(line):
     # Pure and side-effect-free on purpose: the live progress print and the final
     # classification both need the exact same parse, and this is independently
@@ -1823,53 +1873,9 @@ def _classify_apply_outcome(cfg, diagnostics, failed_resources, completed_resour
     # for it at all, hence including incomplete_resources, not just failed_resources)
     # while AWS actually created it. Ask AWS directly, for every resource this attempt
     # never confirmed, before any transient-retry decision below ever runs.
-    unconfirmed = failed_resources | incomplete_resources
-    if unconfirmed:
-        name = f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
-        for addr in sorted(unconfirmed):
-            tf_type = addr.split("[")[0].split(".")[0]
-            status = resource_existence_status(cfg, tf_type, name)
-            if status["status"] == "not_found":
-                continue
-            # Root-cause fix (remaining rc11 gap): "unknown_type" used to fall through
-            # to the old apply_complete-based retry logic below, which treats a MISSING
-            # completion event as proof nothing was created - that is precisely the
-            # false assumption behind the original kalanestham incident, just one level
-            # removed (now for resource types with no existence checker, like EC2,
-            # instead of one Terraform merely failed to confirm). Automatic retry is
-            # only ever safe when absence is CONCLUSIVELY verified, never inferred from
-            # an event that simply didn't happen - so this must block exactly like a
-            # confirmed "exists" or an inconclusive permission/check failure does below.
-            if status["status"] == "unknown_type":
-                return {"status": "failed", "retryable": False,
-                        "message": (f"{addr} is a resource type ADIE cannot independently verify the existence of, "
-                                     "and Terraform did not confirm whether it was actually created before this "
-                                     "error. A missing completion event is never treated as proof nothing was "
-                                     "created - refusing to retry automatically. Check the AWS console for this "
-                                     "resource yourself before reconciling (a fresh tf-plan, approve, provision).")}
-            if status["status"] == "exists":
-                return {"status": "failed", "retryable": False,
-                        "message": (f"AWS confirms {addr} (named {name}) already exists, even though Terraform "
-                                     "did not record a successful creation for it - never retrying automatically, "
-                                     "since that would attempt to create an already-existing resource. An "
-                                     "administrator must reconcile Terraform state manually (e.g. a reviewed "
-                                     "terraform import) before continuing; ADIE does not do this automatically.")}
-            if status["status"] == "owned_by_other":
-                return {"status": "failed", "retryable": False,
-                        "message": (f"A resource matching the expected name for {addr} ({name}) exists in AWS but "
-                                     "is not tagged as belonging to this project/environment - refusing to proceed "
-                                     "automatically. Confirm with an administrator what this resource actually is "
-                                     "before continuing.")}
-            if status["status"] == "permission_denied":
-                return {"status": "failed", "retryable": False,
-                        "message": (f"Could not verify whether {addr} already exists in AWS - this identity lacks "
-                                     "permission to check. An inconclusive result is never treated as \"safe to "
-                                     "retry\"; ask your administrator to grant the missing read-only permission, "
-                                     "then retry.")}
-            return {"status": "failed", "retryable": False,
-                    "message": (f"Could not verify whether {addr} already exists in AWS due to an unexpected "
-                                 "error during the check. Refusing to retry automatically; reconcile manually "
-                                 "before continuing.")}
+    refusal = _refuse_if_resources_not_confirmed_absent(cfg, failed_resources | incomplete_resources)
+    if refusal is not None:
+        return {"status": "failed", "retryable": False, "message": refusal}
     if TF_STATE_LOCK_RE.search(combined):
         detail = next((d for s, d in texts if d), "")
         return {"status": "failed", "retryable": False,
@@ -1985,6 +1991,12 @@ def provision(p,cfg):
     pattern=p.get("plan.json")["pattern"]; spec=pattern_spec(pattern)
     require(r["files"]==verify_infra_inputs(pattern,p,cfg) and r["plan_file_sha256"]==filehash(p.tf/"approved.tfplan"),"Terraform files or binary plan changed.")
     require(check_changes(json.loads(tf_run(p,cfg,"show","-json","approved.tfplan")),spec["types"])==r["changes"],"Plan review changed.")
+    # Root-cause fix (kalanestham, manual resume path): the authoritative check, right
+    # before the only call that actually mutates AWS - prepare_tf_plan already checked
+    # this once, but time may have passed since tf-plan/approve, and this is the one
+    # place every single apply attempt (fresh or resumed) must pass through regardless.
+    refusal=_refuse_if_resources_not_confirmed_absent(cfg,set(r["changes"]))
+    require(refusal is None,refusal or "")
     consume(p,"infra"); p.stage("PROVISIONING")
     try:
         tf_apply_monitored(p,cfg,"approved.tfplan",timeout=2400)
