@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 
@@ -128,6 +129,25 @@ def pg_identifier(value):
     require(bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,62}",v)),"Invalid PostgreSQL identifier: start with a letter, then letters/digits/underscores, max 63 chars.")
     return v
 
+def port_number(value):
+    n=int(value)
+    require(0<n<65536,"Port must be between 1 and 65535.")
+    return n
+
+def ec2_runtime(value):
+    v=str(value)
+    require(v in ("node","python"),'app_runtime must be "node" or "python".')
+    return v
+
+def ec2_entrypoint(value):
+    # Relative path only, no symlink/path-escape tricks - this becomes a fixed,
+    # reviewed systemd ExecStart line baked into the SSM deploy document at apply
+    # time, never a runtime-supplied command.
+    v=str(value)
+    require(bool(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}",v)) and ".." not in v.split("/"),
+            "Invalid app_entrypoint: a relative path, no leading slash, no \"..\".")
+    return v
+
 # Pattern adapter registry: each entry wires one architecture pattern to its Terraform
 # template, allowed resource types and input variables. Adding a pattern here only makes
 # its Terraform wiring reusable by the generic prepare_infra/verify_infra_inputs helpers;
@@ -198,14 +218,18 @@ PATTERNS = {
     },
     "ec2": {
         "template": ASSETS / "terraform/ec2/main.tf",
+        "extra_templates": {"deploy.sh.tpl": ASSETS / "terraform/ec2/deploy.sh.tpl"},
         "types": {"aws_security_group", "aws_vpc_security_group_ingress_rule", "aws_vpc_security_group_egress_rule",
-                  "aws_iam_role", "aws_iam_role_policy_attachment", "aws_iam_instance_profile", "aws_instance", "aws_eip"},
-        "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
+                  "aws_iam_role", "aws_iam_role_policy_attachment", "aws_iam_role_policy", "aws_iam_instance_profile", "aws_instance", "aws_eip",
+                  "aws_s3_bucket", "aws_s3_bucket_public_access_block", "aws_s3_bucket_ownership_controls",
+                  "aws_s3_bucket_versioning", "aws_s3_bucket_server_side_encryption_configuration", "aws_ssm_document"},
+        "files": {"main.tf", "deploy.sh.tpl", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
         "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
         "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
-        "required_vars": {"vpc_id": (str, str), "subnet_id": (str, str)},
+        "required_vars": {"vpc_id": (str, str), "subnet_id": (str, str),
+                           "app_port": (port_number, int), "app_runtime": (ec2_runtime, str), "app_entrypoint": (ec2_entrypoint, str)},
         "opt_vars": {"instance_type": (str, str, "t3.micro"), "root_volume_size": (int, int, 20)},
-        "outputs": ("instance_id", "public_ip", "security_group_id", "instance_role_arn"),
+        "outputs": ("instance_id", "public_ip", "security_group_id", "instance_role_arn", "artifact_bucket", "deploy_document_name"),
     },
     "lightsail": {
         "template": ASSETS / "terraform/lightsail/main.tf",
@@ -343,7 +367,15 @@ PATTERN_REQUIRED_ACTIONS = {
             "ec2:AllocateAddress", "ec2:AssociateAddress", "ec2:CreateTags", "ec2:DescribeInstances", "ec2:DescribeSecurityGroups",
             "ec2:DescribeVpcs", "ec2:DescribeSubnets", "ec2:DescribeRouteTables",
             "ec2:DescribeAddresses", "ec2:DescribeInstanceStatus", "ec2:StopInstances", "ec2:StartInstances", "ec2:CreateImage",
-            "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole", "iam:CreateInstanceProfile", "iam:AddRoleToInstanceProfile"],
+            "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole", "iam:CreateInstanceProfile", "iam:AddRoleToInstanceProfile",
+            # GIndustries gaps #16/#17: app deployment onto EC2 was guided-only - the
+            # artifact bucket + SSM deploy document below are the infra side of closing
+            # it; s3:PutObject/ssm:SendCommand/ssm:GetCommandInvocation are what the
+            # *operator* needs at release time (the instance's own role is separate,
+            # see the Terraform module's aws_iam_role_policy.instance_artifacts).
+            "s3:CreateBucket", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
+            "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutObject",
+            "ssm:CreateDocument", "ssm:DescribeDocument", "ssm:AddTagsToResource", "ssm:SendCommand", "ssm:GetCommandInvocation"],
     "lightsail": ["lightsail:CreateInstances", "lightsail:GetInstance", "lightsail:TagResource", "lightsail:OpenInstancePublicPorts",
                   "lightsail:AllocateStaticIp", "lightsail:AttachStaticIp", "lightsail:StopInstance", "lightsail:StartInstance",
                   "lightsail:CreateInstanceSnapshot", "lightsail:GetInstanceMetricData"],
@@ -879,13 +911,16 @@ def template_files(pattern,tf):
     spec=pattern_spec(pattern)
     require(tf.is_dir() and not tf.is_symlink(), "Prepare Terraform first.")
     # Include .terraform.lock.hcl and every root config/variable file; disallow unexpected config from agents.
+    extra_templates=spec.get("extra_templates",{})
     files={}
     for p in sorted(tf.iterdir()):
-        if p.name.endswith((".tf",".tf.json",".tfvars",".tfvars.json",".hcl")):
+        if p.name.endswith((".tf",".tf.json",".tfvars",".tfvars.json",".hcl")) or p.name in extra_templates:
             require(p.is_file() and not p.is_symlink(),"Unsafe Terraform file.")
-            require(p.name in spec["files"],"Unexpected Terraform configuration file.")
+            require(p.name in spec["files"] or p.name in extra_templates,"Unexpected Terraform configuration file.")
             files[p.name]=filehash(p)
     require(files.get("main.tf")==filehash(spec["template"]),"Template modified; require administrator review outside V1.")
+    for name,source in extra_templates.items():
+        require(files.get(name)==filehash(source),f"Template modified: {name!r}; require administrator review outside V1.")
     return files
 
 def tf_run(proj,cfg,*args,timeout=600,diagnose_json=False):
@@ -950,6 +985,8 @@ def prepare_infra(pattern,p,cfg,**opts):
     require(BUCKET.fullmatch(name),"Generated resource name invalid; use shorter project name.")
     p.tf.mkdir(parents=True)
     shutil.copyfile(spec["template"],p.tf/"main.tf")
+    for extra_name,extra_source in spec.get("extra_templates",{}).items():
+        shutil.copyfile(extra_source,p.tf/extra_name)
     values=spec["fixed_vars"](cfg,name)
     for key,(cast,typ) in spec.get("required_vars",{}).items():
         require(key in opts and opts[key] not in (None,"",[]),f"Missing required input: {key}.")
@@ -1486,6 +1523,87 @@ def rollback_lambda(p,cfg):
     except Exception:
         p.stage("ROLLBACK_RECONCILE_REQUIRED"); raise
 
+# GIndustries gaps #16/#17: EC2 app deployment, closed via the bounded SSM document
+# baked into the ec2 Terraform module (see ec2/deploy.sh.tpl) - never AWS-RunShellScript's
+# free-form commands. send-command is async; poll a bounded number of times rather than
+# a wall-clock deadline, so a never-terminal status fails in bounded iterations, not an
+# unbounded real-time wait.
+SSM_DEPLOY_MAX_POLLS=60
+SSM_DEPLOY_POLL_SECONDS=5
+
+def run_ssm_deploy(cfg,inv,artifact_key,artifact_sha256):
+    out=aws(cfg,"ssm","send-command","--instance-ids",inv["instance_id"],"--document-name",inv["deploy_document_name"],
+            "--parameters",json.dumps({"ArtifactKey":[artifact_key],"ArtifactSha256":[artifact_sha256]}),
+            "--timeout-seconds","600")
+    command_id=out["Command"]["CommandId"]
+    status=None
+    for _ in range(SSM_DEPLOY_MAX_POLLS):
+        result=aws(cfg,"ssm","get-command-invocation","--command-id",command_id,"--instance-id",inv["instance_id"])
+        status=result.get("Status")
+        if status in ("Success","Failed","Cancelled","TimedOut"): break
+        time.sleep(SSM_DEPLOY_POLL_SECONDS)
+    require(status=="Success",f"SSM deploy command did not reach Success (status: {status!r}). Review sanitized local diagnostics; do not retry blindly.")
+    return command_id
+
+def prepare_release_ec2(p,cfg,artifact):
+    plan=assert_plan(p,cfg); ident=identity(cfg); inv=verify_inventory(p,cfg); path=artifact_path(p,artifact)
+    entrypoint=read_json(p.tf/"values.auto.tfvars.json")["app_entrypoint"]
+    files=manifest(path,required_entry=entrypoint)
+    record={"kind":"release","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),"inventory":fingerprint(inv),
+            "artifact":path.relative_to(p.root).as_posix(),"files":files,"cost":plan["cost"],"created":now().isoformat()}
+    p.save("release-review.json",record); p.stage("RELEASE_REVIEW_READY")
+    return {"review":record,"fingerprint":fingerprint(record),"warning":"Review application files before approval. Publishing zips this directory, uploads it to the instance's own artifact bucket and runs the reviewed SSM deploy document."}
+
+def deploy_ec2(p,cfg):
+    r=checked_review(p,cfg,"release"); inv=verify_inventory(p,cfg)
+    require(r["inventory"]==fingerprint(inv),"Inventory changed.")
+    path=artifact_path(p,r["artifact"]); require(manifest(path,required_entry=None)==r["files"],"Artifact changed; prepare and approve again.")
+    consume(p,"release"); p.stage("PUBLISHING")
+    try:
+        with tempfile.TemporaryDirectory(prefix="adie-ec2-") as staging:
+            zip_path=Path(staging)/"artifact.zip"
+            with zipfile.ZipFile(zip_path,"w",zipfile.ZIP_DEFLATED) as zf:
+                for key in sorted(r["files"]):
+                    source=path/key; require(not source.is_symlink() and filehash(source)==r["files"][key]["sha256"],"Artifact changed during publication.")
+                    data=source.read_bytes(); require(digest(data)==r["files"][key]["sha256"],"Artifact changed during read.")
+                    zf.writestr(key,data)
+            artifact_sha256=filehash(zip_path)
+            artifact_key=f"releases/{now().strftime('%Y%m%dt%H%M%Sz')}-{artifact_sha256[:12]}.zip"
+            aws(cfg,"s3api","put-object","--bucket",inv["artifact_bucket"],"--key",artifact_key,"--body",str(zip_path),json_result=False)
+        command_id=run_ssm_deploy(cfg,inv,artifact_key,artifact_sha256)
+        append_jsonl(p.p("releases.jsonl"),{"at":now().isoformat(),"config":fingerprint(cfg),"inventory":fingerprint(inv),
+                                             "artifact":r["artifact"],"artifact_key":artifact_key,"artifact_sha256":artifact_sha256,"command_id":command_id})
+        p.stage("VERIFIED_INDEX",instance_id=inv["instance_id"],command_id=command_id)
+        return {"instance_id":inv["instance_id"],"public_ip":inv.get("public_ip"),"command_id":command_id,
+                "verified":"SSM deploy command completed successfully on the instance; manual browser/route tests still required."}
+    except Exception:
+        p.stage("RELEASE_RECONCILE_REQUIRED"); raise
+
+def prepare_rollback_ec2(p,cfg):
+    plan=assert_plan(p,cfg); ident=identity(cfg); inv=verify_inventory(p,cfg)
+    history=[h for h in read_jsonl(p.p("releases.jsonl")) if h.get("config")==fingerprint(cfg) and h.get("inventory")==fingerprint(inv)]
+    require(len(history)>=2,"No prior verified release available to roll back to.")
+    current,target=history[-1],history[-2]
+    require(current["artifact_key"]!=target["artifact_key"],"Target release is identical to current; nothing to roll back.")
+    record={"kind":"rollback","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),"inventory":fingerprint(inv),
+            "from":current["at"],"to":target["at"],"artifact_key":target["artifact_key"],"artifact_sha256":target["artifact_sha256"],"created":now().isoformat()}
+    p.save("rollback-review.json",record); p.stage("ROLLBACK_REVIEW_READY")
+    return {"review":record,"fingerprint":fingerprint(record),"warning":"Re-runs the reviewed SSM deploy document with a previous artifact; review before approval."}
+
+def rollback_ec2(p,cfg):
+    r=checked_review(p,cfg,"rollback"); inv=verify_inventory(p,cfg)
+    require(r["inventory"]==fingerprint(inv),"Inventory changed.")
+    consume(p,"rollback"); p.stage("ROLLING_BACK")
+    try:
+        command_id=run_ssm_deploy(cfg,inv,r["artifact_key"],r["artifact_sha256"])
+        append_jsonl(p.p("releases.jsonl"),{"at":now().isoformat(),"config":r["config"],"inventory":r["inventory"],
+                                             "artifact":"rollback-to:"+r["to"],"artifact_key":r["artifact_key"],"artifact_sha256":r["artifact_sha256"],"command_id":command_id})
+        p.stage("VERIFIED_INDEX",instance_id=inv["instance_id"],rollback_to=r["to"])
+        return {"instance_id":inv["instance_id"],"command_id":command_id,
+                "verified":"SSM deploy command completed successfully on the instance (rollback); manual browser/route tests still required.","restored_to":r["to"]}
+    except Exception:
+        p.stage("ROLLBACK_RECONCILE_REQUIRED"); raise
+
 def verify_dynamodb_inventory(p,cfg):
     inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
     name=f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
@@ -1623,6 +1741,8 @@ RELEASE_ADAPTERS = {
             "prepare_rollback": prepare_rollback_ecs, "rollback": rollback_ecs},
     "lambda": {"prepare_release": prepare_release_lambda, "deploy": deploy_lambda,
                "prepare_rollback": prepare_rollback_lambda, "rollback": rollback_lambda},
+    "ec2": {"prepare_release": prepare_release_ec2, "deploy": deploy_ec2,
+            "prepare_rollback": prepare_rollback_ec2, "rollback": rollback_ec2},
 }
 
 def current_pattern(p):
@@ -2304,6 +2424,8 @@ def parser():
     x=sub.add_parser("prepare-ec2")
     x.add_argument("--vpc-id",required=True); x.add_argument("--subnet-id",required=True)
     x.add_argument("--instance-type",default="t3.micro"); x.add_argument("--root-volume-size",type=int,default=20)
+    x.add_argument("--app-port",type=int,required=True); x.add_argument("--app-runtime",choices=["node","python"],required=True)
+    x.add_argument("--app-entrypoint",required=True)
     x=sub.add_parser("prepare-lightsail")
     x.add_argument("--bundle-id",default="nano_3_0"); x.add_argument("--blueprint-id",default="amazon_linux_2")
     x=sub.add_parser("prepare-amplify"); x.add_argument("--platform",default="WEB")
@@ -2387,7 +2509,8 @@ def main(argv=None):
                 policy_path=Path(a.policy_file); require(policy_path.is_file() and not policy_path.is_symlink(),"--policy-file must be an existing, non-symlink file.")
                 with p.lock(): result=prepare_infra("github-oidc",p,c,repository=a.repository,github_environment=a.github_environment,policy_json=policy_path.read_text(encoding="utf-8"))
             elif a.cmd=="prepare-ec2":
-                with p.lock(): result=prepare_infra("ec2",p,c,vpc_id=a.vpc_id,subnet_id=a.subnet_id,instance_type=a.instance_type,root_volume_size=a.root_volume_size)
+                with p.lock(): result=prepare_infra("ec2",p,c,vpc_id=a.vpc_id,subnet_id=a.subnet_id,instance_type=a.instance_type,root_volume_size=a.root_volume_size,
+                                                     app_port=a.app_port,app_runtime=a.app_runtime,app_entrypoint=a.app_entrypoint)
             elif a.cmd=="prepare-lightsail":
                 with p.lock(): result=prepare_infra("lightsail",p,c,bundle_id=a.bundle_id,blueprint_id=a.blueprint_id)
             elif a.cmd=="prepare-amplify":

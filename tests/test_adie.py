@@ -1070,29 +1070,47 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(self.planned_ec2()["pattern"],"ec2")
     def test_prepare_ec2_defaults(self):
         self.planned_ec2()
-        result=adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a")
+        result=adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a",app_port=3000,app_runtime="node",app_entrypoint="server.js")
         self.assertEqual(result["resource_name"],"adie-123456789012-demo-development")
         v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
         self.assertEqual(v["instance_type"],"t3.micro"); self.assertEqual(v["root_volume_size"],20)
+        self.assertEqual(v["app_port"],3000); self.assertEqual(v["app_runtime"],"node"); self.assertEqual(v["app_entrypoint"],"server.js")
         self.assertIn("main.tf",adie.verify_infra_inputs("ec2",self.p,CFG))
+        self.assertIn("deploy.sh.tpl",adie.verify_infra_inputs("ec2",self.p,CFG))
+        self.assertTrue((self.p.tf/"deploy.sh.tpl").is_file())
     def test_prepare_ec2_missing_required_var_refused(self):
         self.planned_ec2()
         with self.assertRaisesRegex(adie.Refusal,"Missing required input: subnet_id"):
-            adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1")
-    def test_ec2_has_no_release_adapter(self):
+            adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",app_port=3000,app_runtime="node",app_entrypoint="server.js")
+    def test_prepare_ec2_invalid_runtime_refused(self):
         self.planned_ec2()
-        with self.assertRaisesRegex(adie.Refusal,"no release/deploy step"):
-            adie.release_adapter("ec2")
+        with self.assertRaises(adie.Refusal):
+            adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a",app_port=3000,app_runtime="ruby",app_entrypoint="server.js")
+    def test_prepare_ec2_invalid_entrypoint_refused(self):
+        self.planned_ec2()
+        with self.assertRaises(adie.Refusal):
+            adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a",app_port=3000,app_runtime="node",app_entrypoint="../../etc/passwd")
+    def test_prepare_ec2_invalid_port_refused(self):
+        self.planned_ec2()
+        with self.assertRaises(adie.Refusal):
+            adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a",app_port=99999,app_runtime="node",app_entrypoint="server.js")
+    def test_ec2_now_has_a_release_adapter(self):
+        # GIndustries gaps #16/#17: EC2 app deployment was guided-only; now executable.
+        self.planned_ec2()
+        adapter=adie.release_adapter("ec2")
+        self.assertIn("prepare_release",adapter); self.assertIn("deploy",adapter)
     def test_ec2_cli_registered(self):
-        ns=adie.parser().parse_args(["prepare-ec2","--vpc-id","vpc-1","--subnet-id","subnet-a"])
+        ns=adie.parser().parse_args(["prepare-ec2","--vpc-id","vpc-1","--subnet-id","subnet-a",
+                                      "--app-port","3000","--app-runtime","node","--app-entrypoint","server.js"])
         self.assertEqual(ns.instance_type,"t3.micro"); self.assertEqual(ns.root_volume_size,20)
+        self.assertEqual(ns.app_port,3000); self.assertEqual(ns.app_runtime,"node"); self.assertEqual(ns.app_entrypoint,"server.js")
         self.assertEqual(adie.parser().parse_args(["plan","--pattern","ec2","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"ec2")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
     def test_ec2_mock_infra_provision(self, inv, tf, _):
         plan=self.planned_ec2()
-        adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a")
+        adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a",app_port=3000,app_runtime="node",app_entrypoint="server.js")
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
         doc={"resource_changes":[{"mode":"managed","type":"aws_instance","address":"aws_instance.app","change":{"actions":["create"]}}]}
         review={"kind":"infra","identity":IDENT,"config":adie.fingerprint(CFG),"architecture":adie.fingerprint(plan),
@@ -1103,7 +1121,73 @@ class TestADIE(unittest.TestCase):
         tf.side_effect=[json.dumps(doc),"",json.dumps(outputs)]
         result=adie.provision(self.p,CFG)
         self.assertEqual(result["instance_id"],"demo-instance_id")
+        self.assertEqual(result["artifact_bucket"],"demo-artifact_bucket")
         self.assertFalse(self.p.p("infra-approval.json").exists())
+
+    # --- EC2 app deployment: release/deploy/rollback (GIndustries #16/#17) ----------
+    def prepared_ec2(self):
+        plan=self.planned_ec2()
+        adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a",app_port=3000,app_runtime="node",app_entrypoint="server.js")
+        return plan
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    def test_prepare_release_ec2_requires_entrypoint_present(self, inv, _):
+        self.prepared_ec2()
+        inv.return_value={"config":adie.fingerprint(CFG),"instance_id":"i-1","artifact_bucket":"b","deploy_document_name":"d"}
+        empty=self.root/"empty_ec2"; empty.mkdir()
+        with self.assertRaisesRegex(adie.Refusal,"server.js"):
+            adie.prepare_release_ec2(self.p,CFG,"empty_ec2")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    def test_prepare_release_ec2_builds_review(self, inv, _):
+        self.prepared_ec2()
+        inv.return_value={"config":adie.fingerprint(CFG),"instance_id":"i-1","artifact_bucket":"b","deploy_document_name":"d"}
+        app=self.root/"app_ec2"; app.mkdir(); (app/"server.js").write_text("listen()")
+        result=adie.prepare_release_ec2(self.p,CFG,"app_ec2")
+        self.assertIn("server.js",result["review"]["files"])
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    @patch.object(adie,"aws")
+    def test_deploy_ec2_uploads_and_sends_ssm_command(self, aws, inv, _):
+        self.prepared_ec2()
+        inventory={"config":adie.fingerprint(CFG),"instance_id":"i-1","public_ip":"1.2.3.4","artifact_bucket":"b","deploy_document_name":"d"}
+        inv.return_value=inventory
+        app=self.root/"app_ec2b"; app.mkdir(); (app/"server.js").write_text("listen()")
+        review=adie.prepare_release_ec2(self.p,CFG,"app_ec2b")["review"]
+        self.p.save("release-review.json",review); self.p.save("release-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
+        def fake(c,*cmd,**kw):
+            if cmd[:2]==("s3api","put-object"): return {}
+            if cmd[:2]==("ssm","send-command"): return {"Command":{"CommandId":"cmd-1"}}
+            if cmd[:2]==("ssm","get-command-invocation"): return {"Status":"Success"}
+            raise AssertionError("unexpected aws call: "+str(cmd))
+        aws.side_effect=fake
+        result=adie.deploy_ec2(self.p,CFG)
+        self.assertEqual(result["command_id"],"cmd-1")
+        self.assertTrue(self.p.p("releases.jsonl").is_file())
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    @patch.object(adie,"aws")
+    def test_deploy_ec2_refuses_on_ssm_failure(self, aws, inv, _):
+        self.prepared_ec2()
+        inv.return_value={"config":adie.fingerprint(CFG),"instance_id":"i-1","artifact_bucket":"b","deploy_document_name":"d"}
+        app=self.root/"app_ec2c"; app.mkdir(); (app/"server.js").write_text("listen()")
+        review=adie.prepare_release_ec2(self.p,CFG,"app_ec2c")["review"]
+        self.p.save("release-review.json",review); self.p.save("release-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
+        def fake(c,*cmd,**kw):
+            if cmd[:2]==("s3api","put-object"): return {}
+            if cmd[:2]==("ssm","send-command"): return {"Command":{"CommandId":"cmd-2"}}
+            if cmd[:2]==("ssm","get-command-invocation"): return {"Status":"Failed"}
+            raise AssertionError("unexpected aws call: "+str(cmd))
+        aws.side_effect=fake
+        with patch.object(adie.time,"sleep"):
+            with self.assertRaisesRegex(adie.Refusal,"did not reach Success"):
+                adie.deploy_ec2(self.p,CFG)
+    def test_run_ssm_deploy_bounded_polls_never_succeeding(self):
+        with patch.object(adie,"aws") as aws, patch.object(adie.time,"sleep") as sleep:
+            aws.side_effect=[{"Command":{"CommandId":"cmd-3"}}]+[{"Status":"InProgress"}]*adie.SSM_DEPLOY_MAX_POLLS
+            with self.assertRaises(adie.Refusal):
+                adie.run_ssm_deploy(CFG,{"instance_id":"i-1","deploy_document_name":"d"},"releases/x.zip","0"*64)
+            self.assertEqual(sleep.call_count,adie.SSM_DEPLOY_MAX_POLLS)
 
     # --- Lightsail pattern (infra-only: app deploy stays guided) --------------------
     def planned_lightsail(self):

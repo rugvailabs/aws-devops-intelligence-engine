@@ -37,6 +37,25 @@ variable "root_volume_size" {
   type    = number
   default = 20
 }
+variable "app_port" {
+  type = number
+}
+variable "app_runtime" {
+  type = string
+  validation {
+    condition     = contains(["node", "python"], var.app_runtime)
+    error_message = "app_runtime must be \"node\" or \"python\"."
+  }
+}
+variable "app_entrypoint" {
+  type = string
+}
+
+locals {
+  runtime_check   = var.app_runtime == "node" ? "node" : "python3"
+  runtime_package = var.app_runtime == "node" ? "nodejs" : "python3"
+  exec_start      = var.app_runtime == "node" ? "/usr/bin/node /opt/app/${var.app_entrypoint}" : "/usr/bin/python3 /opt/app/${var.app_entrypoint}"
+}
 
 provider "aws" {
   region              = var.region
@@ -136,6 +155,97 @@ resource "aws_eip" "app" {
   }
 }
 
+# GIndustries gap #16/#17: app deployment onto EC2 was guided-only - this bucket holds
+# the hash-pinned release artifact the SSM document below downloads; same hardening as
+# the static pattern's own bucket. The instance only ever reads (never writes) here -
+# uploads come from the operator's own session, same as every other release artifact.
+resource "aws_s3_bucket" "artifacts" {
+  bucket        = "${var.resource_name}-artifacts"
+  force_destroy = false
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+resource "aws_s3_bucket_public_access_block" "artifacts" {
+  bucket                  = aws_s3_bucket.artifacts.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+resource "aws_s3_bucket_ownership_controls" "artifacts" {
+  bucket = aws_s3_bucket.artifacts.id
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+resource "aws_s3_bucket_versioning" "artifacts" {
+  bucket = aws_s3_bucket.artifacts.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+resource "aws_s3_bucket_server_side_encryption_configuration" "artifacts" {
+  bucket = aws_s3_bucket.artifacts.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+resource "aws_iam_role_policy" "instance_artifacts" {
+  name = "${var.resource_name}-artifacts"
+  role = aws_iam_role.instance.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["s3:GetObject"]
+      Resource = "${aws_s3_bucket.artifacts.arn}/*"
+    }]
+  })
+}
+
+# Bounded deploy mechanism (never AWS-RunShellScript's free-form commands): every
+# parameter is pattern-validated, the script itself is fixed/reviewed content baked in
+# at apply time (runtime/entrypoint/port are infra-reviewed, not passed per deploy) -
+# only ArtifactKey/ArtifactSha256 vary release to release.
+resource "aws_ssm_document" "deploy" {
+  name            = "${var.resource_name}-deploy"
+  document_type   = "Command"
+  document_format = "JSON"
+  content = jsonencode({
+    schemaVersion = "2.2"
+    description   = "ADIE-managed application deploy for ${var.resource_name} - no arbitrary commands; every parameter is pattern-validated."
+    parameters = {
+      ArtifactKey = {
+        type           = "String"
+        description    = "S3 key of the reviewed, hash-pinned release artifact."
+        allowedPattern = "^[A-Za-z0-9/_.-]{1,500}$"
+      }
+      ArtifactSha256 = {
+        type           = "String"
+        description    = "SHA-256 of the artifact; verified before extraction."
+        allowedPattern = "^[a-f0-9]{64}$"
+      }
+    }
+    mainSteps = [{
+      action = "aws:runShellScript"
+      name   = "deployApp"
+      inputs = {
+        runCommand = split("\n", templatefile("${path.module}/deploy.sh.tpl", {
+          artifact_bucket = aws_s3_bucket.artifacts.id
+          region          = var.region
+          app_port        = var.app_port
+          runtime_check   = local.runtime_check
+          runtime_package = local.runtime_package
+          exec_start      = local.exec_start
+        }))
+      }
+    }]
+  })
+}
+
 output "instance_id" {
   value = aws_instance.app.id
 }
@@ -147,4 +257,10 @@ output "security_group_id" {
 }
 output "instance_role_arn" {
   value = aws_iam_role.instance.arn
+}
+output "artifact_bucket" {
+  value = aws_s3_bucket.artifacts.id
+}
+output "deploy_document_name" {
+  value = aws_ssm_document.deploy.name
 }
