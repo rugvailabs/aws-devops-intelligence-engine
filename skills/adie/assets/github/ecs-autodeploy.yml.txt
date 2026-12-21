@@ -1,0 +1,151 @@
+# REVIEW-ONLY TEMPLATE. Rename to .github/workflows/adie-ecs-@ENV@.yml only after administrator review.
+# Requires a live, unexpired `authorize-deployment` authorization for this repository/branch/
+# pattern (ADIE checks this before ever rendering this file) and GitHub branch protection on
+# @BRANCH@ (also checked before rendering) - both are hard prerequisites, not suggestions.
+# UNLIKE static/lambda's auto-deploy build job, this one DOES need AWS credentials (to push
+# the built image to this project's own ECR repository) - it is not equivalent to an
+# unprivileged build job, and the same @ROLE@ needs ECR push actions in addition to the
+# deploy actions below. Review your build step's own dependencies accordingly: a compromised
+# one here CAN reach ECR push (never ECS/IAM) with this scoping.
+# Role must be scoped to no more than: ecr:GetAuthorizationToken, ecr:BatchCheckLayerAvailability,
+# ecr:InitiateLayerUpload, ecr:UploadLayerPart, ecr:CompleteLayerUpload, ecr:PutImage,
+# ecr:DescribeImages, ecs:DescribeClusters, ecs:DescribeServices, ecs:DescribeTaskDefinition,
+# ecs:RegisterTaskDefinition, ecs:UpdateService, iam:PassRole (execution/task roles only),
+# sts:GetCallerIdentity, plus ssm:GetParameter scoped to exactly
+# arn:aws:ssm:@REGION@:@ACCOUNT@:parameter/adie/@ACCOUNT@/@NAME@/@ENV@/deploy-authorization
+# (never a wildcard parameter resource). See 06-github.md. REQUIRED: add a CODEOWNERS entry for
+# .github/workflows/** before enabling - this authorization-check step lives in the same
+# protected branch a future PR could otherwise try to quietly edit.
+name: ADIE ecs release (auto-deploy)
+on:
+  workflow_dispatch:
+  push:
+    branches: ['@BRANCH@']
+permissions:
+  contents: read
+concurrency:
+  group: adie-@ENV@
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == '@REPO@' && github.ref == 'refs/heads/@BRANCH@'
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # ADMIN: replace with this project's real install/test/image-build commands,
+      # producing a local image tagged "app:build". Review this step's dependencies
+      # carefully - this job (unlike static/lambda's) has ECR push credentials.
+      - name: "Install, test and build image (ADMIN: fill in real commands before enabling)"
+        run: |
+          echo "::error::Replace this step with the project's real install/test/image-build commands before enabling auto-deploy." && exit 1
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e
+        with:
+          role-to-assume: '@ROLE@'
+          aws-region: '@REGION@'
+          allowed-account-ids: '@ACCOUNT@'
+      - name: Verify AWS account
+        run: test "$(aws sts get-caller-identity --query Account --output text)" = "@ACCOUNT@"
+      - name: Push image keyed by commit SHA; capture immutable digest
+        id: push
+        run: |
+          aws ecr get-login-password --region '@REGION@' | docker login --username AWS --password-stdin '@ECRURL@'
+          docker tag app:build '@ECRURL@:${{ github.sha }}'
+          docker push '@ECRURL@:${{ github.sha }}'
+          digest=$(aws ecr describe-images --repository-name '@ECRREPO@' --image-ids imageTag="${{ github.sha }}" --query 'imageDetails[0].imageDigest' --output text)
+          echo "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::Could not resolve a valid immutable digest for the pushed image"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+  publish:
+    needs: build
+    if: github.repository == '@REPO@' && github.ref == 'refs/heads/@BRANCH@'
+    runs-on: ubuntu-latest
+    environment: '@ENV@'
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      IMAGE_DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - name: Validate image digest from build job
+        run: echo "$IMAGE_DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::image digest from build job must be an immutable sha256 digest"; exit 1; }
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e
+        with:
+          role-to-assume: '@ROLE@'
+          aws-region: '@REGION@'
+          allowed-account-ids: '@ACCOUNT@'
+      - name: Verify AWS account
+        run: test "$(aws sts get-caller-identity --query Account --output text)" = "@ACCOUNT@"
+      - name: Verify standing deployment authorization
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          from datetime import datetime, timezone
+          raw = subprocess.run(["aws","ssm","get-parameter","--name","/adie/@ACCOUNT@/@NAME@/@ENV@/deploy-authorization"],capture_output=True,text=True)
+          if raw.returncode != 0:
+              print("::error::No standing deployment authorization found, or this role cannot read it."); sys.exit(1)
+          record = json.loads(json.loads(raw.stdout)["Parameter"]["Value"])
+          assert record.get("authorized") is True, "Deployment authorization has been revoked."
+          assert record.get("repository") == "@REPO@" and record.get("branch") == "@BRANCH@" and record.get("pattern") == "ecs", "Authorization scope mismatch."
+          age_days = (datetime.now(timezone.utc) - datetime.fromisoformat(record["authorized_at"])).days
+          assert age_days <= record.get("max_age_days", 90), "Standing authorization has expired; re-run authorize-deployment."
+          PY
+      - name: Verify image exists in this project's ECR repository
+        run: |
+          aws ecr describe-images --repository-name '@ECRREPO@' --image-ids imageDigest="$IMAGE_DIGEST" --output json | python3 -c 'import json,os,sys; d=json.load(sys.stdin)["imageDetails"][0]; assert d["imageDigest"]==os.environ["IMAGE_DIGEST"] and d["repositoryName"]=="@ECRREPO@"'
+      - name: Verify ECS cluster and service are active; capture current task definition for rollback
+        run: |
+          test "$(aws ecs describe-clusters --clusters '@CLUSTER@' --query 'clusters[0].status' --output text)" = ACTIVE
+          test "$(aws ecs describe-services --cluster '@CLUSTER@' --services '@SERVICE@' --query 'services[0].status' --output text)" = ACTIVE
+          aws ecs describe-services --cluster '@CLUSTER@' --services '@SERVICE@' --query 'services[0].taskDefinition' --output text > previous_task_definition.txt
+      - name: Re-verify standing deployment authorization immediately before mutating
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          raw = subprocess.run(["aws","ssm","get-parameter","--name","/adie/@ACCOUNT@/@NAME@/@ENV@/deploy-authorization"],capture_output=True,text=True)
+          if raw.returncode != 0:
+              print("::error::Standing deployment authorization disappeared since the earlier check; refusing to deploy."); sys.exit(1)
+          record = json.loads(json.loads(raw.stdout)["Parameter"]["Value"])
+          assert record.get("authorized") is True, "Deployment authorization was revoked mid-run."
+          PY
+      - name: Register task definition revision with reviewed digest; update service; wait stable
+        env:
+          IMAGE_URI: '@ECRURL@@${{ env.IMAGE_DIGEST }}'
+          CLUSTER: '@CLUSTER@'
+          SERVICE: '@SERVICE@'
+          TASK_FAMILY: '@TASKFAMILY@'
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          current = json.loads(subprocess.run(["aws","ecs","describe-task-definition","--task-definition",os.environ["TASK_FAMILY"]],check=True,capture_output=True,text=True).stdout)["taskDefinition"]
+          containers = current["containerDefinitions"]
+          assert len(containers) == 1, "Unexpected task definition shape; reconcile manually before retrying."
+          containers[0]["image"] = os.environ["IMAGE_URI"]
+          register = json.loads(subprocess.run(["aws","ecs","register-task-definition","--family",current["family"],
+              "--container-definitions",json.dumps(containers),
+              "--execution-role-arn",current["executionRoleArn"],"--task-role-arn",current["taskRoleArn"],
+              "--network-mode",current["networkMode"],"--requires-compatibilities",*current["requiresCompatibilities"],
+              "--cpu",str(current["cpu"]),"--memory",str(current["memory"])],check=True,capture_output=True,text=True).stdout)
+          new_arn = register["taskDefinition"]["taskDefinitionArn"]
+          subprocess.run(["aws","ecs","update-service","--cluster",os.environ["CLUSTER"],"--service",os.environ["SERVICE"],
+              "--task-definition",new_arn,"--force-new-deployment"],check=True)
+          subprocess.run(["aws","ecs","wait","services-stable","--cluster",os.environ["CLUSTER"],"--services",os.environ["SERVICE"]],check=True)
+          print(new_arn)
+          PY
+      - name: Verify ALB reachable over HTTP after deploy
+        run: |
+          curl --fail --silent --show-error --max-time 30 'http://@ALBDNS@/' -o /dev/null
+          # Add browser/app-specific smoke tests before enabling automatic branch pushes.
+      - name: Roll back service to previous task definition on failure
+        if: failure()
+        run: |
+          prev=$(cat previous_task_definition.txt 2>/dev/null || echo "")
+          if [ -z "$prev" ]; then echo "No previous task definition captured; nothing to roll back."; exit 0; fi
+          aws ecs update-service --cluster '@CLUSTER@' --service '@SERVICE@' --task-definition "$prev" --force-new-deployment
+          aws ecs wait services-stable --cluster '@CLUSTER@' --services '@SERVICE@'
+          echo "Rolled back service @SERVICE@ to $prev."

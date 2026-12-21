@@ -1,0 +1,171 @@
+# REVIEW-ONLY TEMPLATE. Rename to .github/workflows/adie-static-@ENV@.yml only after administrator review.
+# Requires a live, unexpired `authorize-deployment` authorization for this repository/branch/
+# pattern (ADIE checks this before ever rendering this file) and GitHub branch protection on
+# @BRANCH@ (also checked before rendering) - both are hard prerequisites, not suggestions.
+# Pinned official action releases where a commit SHA could be verified; the two
+# actions/*-artifact steps below could NOT be verified against a real commit SHA without
+# network access while this file was generated - pin them to a specific commit yourself
+# (check the action's releases page) before enabling, same discipline as every other action here.
+# Role must be scoped to no more than: s3:ListBucket, s3:GetBucketLocation, s3:GetBucketVersioning,
+# s3:GetBucketPublicAccessBlock, s3:PutObject, s3:GetObject, cloudfront:CreateInvalidation,
+# cloudfront:GetInvalidation, cloudfront:GetDistribution, sts:GetCallerIdentity, plus
+# ssm:GetParameter scoped to exactly arn:aws:ssm:@REGION@:@ACCOUNT@:parameter/adie/@ACCOUNT@/@NAME@/@ENV@/deploy-authorization
+# (never a wildcard parameter resource). See 06-github.md. REQUIRED: add a CODEOWNERS entry for
+# .github/workflows/** before enabling - this authorization-check step lives in the same
+# protected branch a future PR could otherwise try to quietly edit.
+name: ADIE static release (auto-deploy)
+on:
+  workflow_dispatch:
+  push:
+    branches: ['@BRANCH@']
+permissions:
+  contents: read
+concurrency:
+  group: adie-@ENV@
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == '@REPO@' && github.ref == 'refs/heads/@BRANCH@'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # ADMIN: replace with this project's real install/test/build commands. This job has
+      # no AWS credentials (no id-token permission) and never will - a compromised
+      # dependency here can only touch this job's own disposable runner, never your AWS
+      # account. Must produce the static output directory at @ARTIFACT@.
+      - name: "Install, test and build (ADMIN: fill in real commands before enabling)"
+        run: |
+          echo "::error::Replace this step with the project's real install/test/build commands before enabling auto-deploy." && exit 1
+      - name: Validate dedicated static build output
+        env:
+          ARTIFACT: '@ARTIFACT@'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re
+          raw = Path(os.environ["ARTIFACT"])
+          assert not raw.is_symlink()
+          p = raw.resolve()
+          assert p.is_relative_to(Path.cwd().resolve()) and p != Path.cwd().resolve()
+          assert (p / 'index.html').is_file()
+          files = [f for f in p.rglob('*') if f.is_file()]
+          assert 0 < len(files) <= 5000
+          assert not any(f.is_symlink() for f in p.rglob('*'))
+          assert not any(any(s.startswith('.') for s in f.relative_to(p).parts) or re.search(r'(?i)(?:^|/)(?:credentials|secrets?)(?:[./]|$)|\.(?:pem|key|p12|tfstate|tfplan|sqlite|db|map)$', f.relative_to(p).as_posix()) for f in files)
+          assert all(f.stat().st_size <= 25 * 1024 * 1024 for f in files)
+          assert sum(f.stat().st_size for f in files) <= 250 * 1024 * 1024
+          assert not any(re.search(rb'-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|\bsk_live_[A-Za-z0-9]+', f.read_bytes()) for f in files)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-output
+          path: '@ARTIFACT@'
+          retention-days: 1
+  publish:
+    needs: build
+    if: github.repository == '@REPO@' && github.ref == 'refs/heads/@BRANCH@'
+    runs-on: ubuntu-latest
+    environment: '@ENV@'
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-output
+          path: '@ARTIFACT@'
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e
+        with:
+          role-to-assume: '@ROLE@'
+          aws-region: '@REGION@'
+          allowed-account-ids: '@ACCOUNT@'
+      - name: Verify AWS account
+        run: test "$(aws sts get-caller-identity --query Account --output text)" = "@ACCOUNT@"
+      - name: Verify standing deployment authorization
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          from datetime import datetime, timezone
+          raw = subprocess.run(["aws","ssm","get-parameter","--name","/adie/@ACCOUNT@/@NAME@/@ENV@/deploy-authorization"],capture_output=True,text=True)
+          if raw.returncode != 0:
+              print("::error::No standing deployment authorization found, or this role cannot read it."); sys.exit(1)
+          record = json.loads(json.loads(raw.stdout)["Parameter"]["Value"])
+          assert record.get("authorized") is True, "Deployment authorization has been revoked."
+          assert record.get("repository") == "@REPO@" and record.get("branch") == "@BRANCH@" and record.get("pattern") == "static", "Authorization scope mismatch."
+          age_days = (datetime.now(timezone.utc) - datetime.fromisoformat(record["authorized_at"])).days
+          assert age_days <= record.get("max_age_days", 90), "Standing authorization has expired; re-run authorize-deployment."
+          PY
+      - name: Verify target bucket controls
+        run: |
+          test "$(aws s3api get-bucket-versioning --bucket '@BUCKET@' --expected-bucket-owner '@ACCOUNT@' --query Status --output text)" = Enabled
+          aws s3api get-public-access-block --bucket '@BUCKET@' --expected-bucket-owner '@ACCOUNT@' --output json | python3 -c 'import json,sys; x=json.load(sys.stdin)["PublicAccessBlockConfiguration"]; assert all(x.get(k) is True for k in ("BlockPublicAcls","IgnorePublicAcls","BlockPublicPolicy","RestrictPublicBuckets"))'
+      - name: Verify distribution account and origin
+        run: |
+          aws cloudfront get-distribution --id '@DIST@' --output json | python3 -c 'import json,sys; d=json.load(sys.stdin)["Distribution"]; assert d["ARN"]=="arn:aws:cloudfront::@ACCOUNT@:distribution/@DIST@" and d["DomainName"]=="@DOMAIN@" and d["Status"]=="Deployed"; assert any(x["DomainName"].startswith("@BUCKET@.s3.") and x.get("OriginAccessControlId") for x in d["DistributionConfig"]["Origins"]["Items"])'
+      - name: Capture current object versions for rollback
+        env:
+          ARTIFACT: '@ARTIFACT@'
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, os
+          from pathlib import Path
+          p = Path(os.environ["ARTIFACT"])
+          previous = {}
+          for f in sorted((x for x in p.rglob('*') if x.is_file()), key=lambda f: f.relative_to(p).as_posix()):
+              key = f.relative_to(p).as_posix()
+              head = subprocess.run(["aws","s3api","head-object","--bucket","@BUCKET@","--key",key,"--expected-bucket-owner","@ACCOUNT@"],capture_output=True,text=True)
+              if head.returncode == 0:
+                  previous[key] = json.loads(head.stdout)["VersionId"]
+          Path("previous_versions.json").write_text(json.dumps(previous))
+          PY
+      - name: Re-verify standing deployment authorization immediately before mutating
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          from datetime import datetime, timezone
+          raw = subprocess.run(["aws","ssm","get-parameter","--name","/adie/@ACCOUNT@/@NAME@/@ENV@/deploy-authorization"],capture_output=True,text=True)
+          if raw.returncode != 0:
+              print("::error::Standing deployment authorization disappeared since the earlier check; refusing to deploy."); sys.exit(1)
+          record = json.loads(json.loads(raw.stdout)["Parameter"]["Value"])
+          assert record.get("authorized") is True, "Deployment authorization was revoked mid-run."
+          PY
+      - name: Publish assets then entry point; retain old objects
+        env:
+          ARTIFACT: '@ARTIFACT@'
+        run: |
+          python3 - <<'PYCODE'
+          import subprocess, mimetypes, os
+          from pathlib import Path
+          p = Path(os.environ["ARTIFACT"])
+          files = sorted((f for f in p.rglob('*') if f.is_file()), key=lambda f:(f.relative_to(p).as_posix()=="index.html", f.as_posix()))
+          for f in files:
+              key = f.relative_to(p).as_posix()
+              subprocess.run(["aws","s3api","put-object","--bucket","@BUCKET@","--key",key,"--body",str(f),"--expected-bucket-owner","@ACCOUNT@","--cache-control","no-cache","--content-type",mimetypes.guess_type(key)[0] or "application/octet-stream"],check=True,stdout=subprocess.DEVNULL)
+          PYCODE
+          id=$(aws cloudfront create-invalidation --distribution-id '@DIST@' --paths '/*' --query Invalidation.Id --output text)
+          aws cloudfront wait invalidation-completed --distribution-id '@DIST@' --id "$id"
+          curl --fail --silent --show-error --max-time 30 'https://@DOMAIN@/' -o /tmp/adie-index.html
+          cmp '@ARTIFACT@/index.html' /tmp/adie-index.html
+          # Add browser/app-specific smoke tests before enabling automatic branch pushes.
+      - name: Roll back to previous object versions on failure
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          prev_file = Path("previous_versions.json")
+          if not prev_file.is_file():
+              print("No previous versions captured (first-ever deploy?); nothing to roll back.")
+              raise SystemExit(0)
+          previous = json.loads(prev_file.read_text())
+          for key, version_id in previous.items():
+              subprocess.run(["aws","s3api","copy-object","--bucket","@BUCKET@","--key",key,
+                  "--copy-source",f"@BUCKET@/{key}?versionId={version_id}","--expected-bucket-owner","@ACCOUNT@"],check=True)
+          if previous:
+              subprocess.run(["aws","cloudfront","create-invalidation","--distribution-id","@DIST@","--paths","/*"],check=True)
+          print(f"Rolled back {len(previous)} object(s) to their previous version.")
+          PY

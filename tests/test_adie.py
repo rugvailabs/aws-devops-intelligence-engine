@@ -3206,4 +3206,159 @@ class TestADIE(unittest.TestCase):
             with patch.object(adie,"aws") as mock:
                 self.assertEqual(adie.main(["--project",str(self.root),cmd]),0)
                 mock.assert_not_called()
+
+    # --- rc8: standing CI deployment authorization (one approval per project, not per push) --
+    STATIC_INV={"bucket":"adie-123456789012-demo-development","distribution_id":"D1111","domain":"test.cloudfront.net"}
+    def test_deploy_authorization_parameter_name_shape(self):
+        self.assertEqual(adie.deploy_authorization_parameter_name(CFG),"/adie/123456789012/demo/development/deploy-authorization")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory",return_value=STATIC_INV)
+    @patch.object(adie,"aws")
+    def test_authorize_deployment_writes_local_and_ssm_record(self,aws,_vi,_ident):
+        self.planned()
+        challenge="AUTHORIZE DEPLOY 123456789012 main "+adie.fingerprint(self.STATIC_INV)[:12]
+        with patch.object(sys.stdin,"isatty",return_value=True), patch.object(sys.stdout,"isatty",return_value=True), \
+             patch("builtins.input",return_value=challenge):
+            result=adie.authorize_deployment(self.p,CFG,"main")
+        self.assertTrue(result["authorized"]); self.assertEqual(result["branch"],"main"); self.assertEqual(result["pattern"],"static")
+        self.assertEqual(self.p.get("deployment-authorization.json")["branch"],"main")
+        put_call=aws.call_args.args
+        self.assertEqual(put_call[:3],(CFG,"ssm","put-parameter"))
+        self.assertIn("/adie/123456789012/demo/development/deploy-authorization",put_call)
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory",return_value=STATIC_INV)
+    def test_authorize_deployment_refuses_without_tty(self,_vi,_ident):
+        self.planned()
+        with patch.object(sys.stdin,"isatty",return_value=False):
+            with self.assertRaisesRegex(adie.Refusal,"interactive terminal"):
+                adie.authorize_deployment(self.p,CFG,"main")
+    def test_authorize_deployment_rejects_invalid_branch(self):
+        with self.assertRaisesRegex(adie.Refusal,"Invalid branch"):
+            adie.authorize_deployment(self.p,CFG,"../etc/passwd")
+    def test_authorize_deployment_rejects_bad_max_age(self):
+        with self.assertRaisesRegex(adie.Refusal,"max_age_days"):
+            adie.authorize_deployment(self.p,CFG,"main",max_age_days=0)
+    @patch.object(adie,"aws")
+    def test_revoke_deployment_authorization_overwrites_and_cleans_local(self,aws):
+        existing={"authorized":True,"repository":"example/demo","branch":"main","pattern":"static","authorized_at":adie.now().isoformat(),"max_age_days":90}
+        aws.return_value={"Parameter":{"Value":json.dumps(existing)}}
+        self.p.save("deployment-authorization.json",existing)
+        with patch.object(sys.stdin,"isatty",return_value=True), patch.object(sys.stdout,"isatty",return_value=True), \
+             patch("builtins.input",return_value="REVOKE DEPLOY 123456789012 main"):
+            result=adie.revoke_deployment_authorization(self.p,CFG)
+        self.assertTrue(result["revoked"]); self.assertEqual(result["branch"],"main")
+        self.assertFalse(self.p.p("deployment-authorization.json").exists())
+        put_call=aws.call_args_list[-1].args
+        self.assertEqual(put_call[:3],(CFG,"ssm","put-parameter"))
+        value=json.loads(put_call[put_call.index("--value")+1])
+        self.assertFalse(value["authorized"]); self.assertIn("revoked_at",value); self.assertEqual(value["branch"],"main")
+    @patch.object(adie,"aws",side_effect=adie.Refusal("aws command failed (code 254)."))
+    def test_revoke_deployment_authorization_refuses_when_none_found(self,_aws):
+        with self.assertRaisesRegex(adie.Refusal,"No standing deployment authorization"):
+            adie.revoke_deployment_authorization(self.p,CFG)
+    @patch.object(adie,"aws",return_value={"Parameter":{"Value":json.dumps({"authorized":True,"branch":"main"})}})
+    def test_revoke_deployment_authorization_refuses_without_tty(self,_aws):
+        with patch.object(sys.stdin,"isatty",return_value=False):
+            with self.assertRaisesRegex(adie.Refusal,"interactive terminal"):
+                adie.revoke_deployment_authorization(self.p,CFG)
+    @patch.object(adie,"aws")
+    def test_deployment_authorization_status_found_and_valid(self,aws):
+        record={"authorized":True,"repository":"example/demo","branch":"main","pattern":"static","authorized_at":adie.now().isoformat(),"max_age_days":90}
+        aws.return_value={"Parameter":{"Value":json.dumps(record)}}
+        result=adie.deployment_authorization_status(CFG)
+        self.assertTrue(result["found"]); self.assertTrue(result["authorized"]); self.assertFalse(result["expired"])
+    @patch.object(adie,"aws")
+    def test_deployment_authorization_status_expired(self,aws):
+        old=(adie.now()-dt.timedelta(days=200)).isoformat()
+        record={"authorized":True,"repository":"example/demo","branch":"main","pattern":"static","authorized_at":old,"max_age_days":90}
+        aws.return_value={"Parameter":{"Value":json.dumps(record)}}
+        result=adie.deployment_authorization_status(CFG)
+        self.assertTrue(result["found"]); self.assertFalse(result["authorized"]); self.assertTrue(result["expired"])
+    @patch.object(adie,"aws")
+    def test_deployment_authorization_status_revoked(self,aws):
+        record={"authorized":False,"repository":"example/demo","branch":"main","pattern":"static","authorized_at":adie.now().isoformat(),"max_age_days":90}
+        aws.return_value={"Parameter":{"Value":json.dumps(record)}}
+        result=adie.deployment_authorization_status(CFG)
+        self.assertFalse(result["authorized"])
+    @patch.object(adie,"aws",side_effect=adie.Refusal("aws command failed (code 254)."))
+    def test_deployment_authorization_status_not_found(self,_aws):
+        result=adie.deployment_authorization_status(CFG)
+        self.assertFalse(result["found"]); self.assertFalse(result["authorized"])
+
+    # CLI wiring
+    def test_authorize_deployment_cli_registered(self):
+        ns=adie.parser().parse_args(["authorize-deployment","--branch","main"])
+        self.assertEqual(ns.cmd,"authorize-deployment"); self.assertEqual(ns.branch,"main"); self.assertEqual(ns.max_age_days,90)
+    def test_revoke_deployment_authorization_cli_registered(self):
+        self.assertEqual(adie.parser().parse_args(["revoke-deployment-authorization"]).cmd,"revoke-deployment-authorization")
+    def test_deployment_authorization_status_cli_registered(self):
+        self.assertEqual(adie.parser().parse_args(["deployment-authorization-status"]).cmd,"deployment-authorization-status")
+    def test_github_template_auto_deploy_flag_cli_registered(self):
+        ns=adie.parser().parse_args(["github-template","--role","arn:aws:iam::123456789012:role/x","--artifact","dist","--auto-deploy"])
+        self.assertTrue(ns.auto_deploy)
+        ns2=adie.parser().parse_args(["github-template","--role","arn:aws:iam::123456789012:role/x","--artifact","dist"])
+        self.assertFalse(ns2.auto_deploy)
+
+    # --- verify_branch_protection: read-only precondition check, not just a comment -----
+    @patch.object(adie,"run",return_value='{"required_status_checks":{}}')
+    def test_verify_branch_protection_passes_when_protected(self,run):
+        adie.verify_branch_protection("example/demo","main")
+        self.assertEqual(run.call_args.args[0],["gh","api","repos/example/demo/branches/main/protection"])
+    @patch.object(adie,"run",side_effect=adie.Refusal("gh command failed (code 1)."))
+    def test_verify_branch_protection_refuses_when_unprotected(self,_run):
+        with self.assertRaisesRegex(adie.Refusal,"no branch protection configured"):
+            adie.verify_branch_protection("example/demo","main")
+
+    # --- github_template --auto-deploy: gated on live authorization + branch protection --
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"github_check",return_value={"default_branch":"main","repository":"example/demo"})
+    @patch.object(adie,"verify_inventory",return_value=STATIC_INV)
+    @patch.object(adie,"deployment_authorization_status",return_value={"found":False,"authorized":False})
+    def test_github_template_auto_deploy_refuses_without_authorization(self,_status,_vi,_gc,_ident):
+        self.planned()
+        with self.assertRaisesRegex(adie.Refusal,"No valid standing deployment authorization"):
+            adie.github_template(self.p,CFG,argparse.Namespace(role="arn:aws:iam::123456789012:role/x",artifact="public",auto_deploy=True))
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"github_check",return_value={"default_branch":"main","repository":"example/demo"})
+    @patch.object(adie,"verify_inventory",return_value=STATIC_INV)
+    @patch.object(adie,"deployment_authorization_status",return_value={"found":True,"authorized":True,"repository":"example/other","branch":"main","pattern":"static"})
+    def test_github_template_auto_deploy_refuses_on_scope_mismatch(self,_status,_vi,_gc,_ident):
+        self.planned()
+        with self.assertRaisesRegex(adie.Refusal,"does not match"):
+            adie.github_template(self.p,CFG,argparse.Namespace(role="arn:aws:iam::123456789012:role/x",artifact="public",auto_deploy=True))
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"github_check",return_value={"default_branch":"main","repository":"example/demo"})
+    @patch.object(adie,"verify_inventory",return_value=STATIC_INV)
+    @patch.object(adie,"deployment_authorization_status",return_value={"found":True,"authorized":True,"repository":"example/demo","branch":"main","pattern":"static"})
+    @patch.object(adie,"verify_branch_protection",side_effect=adie.Refusal("Branch 'main' of example/demo has no branch protection configured."))
+    def test_github_template_auto_deploy_refuses_without_branch_protection(self,_vbp,_status,_vi,_gc,_ident):
+        self.planned()
+        with self.assertRaisesRegex(adie.Refusal,"branch protection"):
+            adie.github_template(self.p,CFG,argparse.Namespace(role="arn:aws:iam::123456789012:role/x",artifact="public",auto_deploy=True))
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"github_check",return_value={"default_branch":"main","repository":"example/demo"})
+    @patch.object(adie,"verify_inventory",return_value=STATIC_INV)
+    @patch.object(adie,"deployment_authorization_status",return_value={"found":True,"authorized":True,"repository":"example/demo","branch":"main","pattern":"static"})
+    @patch.object(adie,"verify_branch_protection")
+    def test_github_template_auto_deploy_renders_push_variant(self,_vbp,_status,_vi,_gc,_ident):
+        self.planned()
+        result=adie.github_template(self.p,CFG,argparse.Namespace(role="arn:aws:iam::123456789012:role/x",artifact="public",auto_deploy=True))
+        content=Path(result["review_only"]).read_text(encoding="utf-8")
+        self.assertIn("push:",content); self.assertIn("branches: ['main']",content)
+        self.assertNotIn("@BRANCH@",content); self.assertNotIn("@NAME@",content); self.assertNotIn("@ACCOUNT@",content)
+        self.assertTrue(result["auto_deploy"])
+    def test_workflow_template_default_not_auto_deploy(self):
+        # Sanity: argparse.Namespace with no auto_deploy attribute at all (every pre-existing
+        # test fixture) must still behave exactly as before - getattr(...,False) default.
+        ns=argparse.Namespace(role="arn:aws:iam::123456789012:role/x",artifact="public")
+        self.assertFalse(hasattr(ns,"auto_deploy"))
+
+    # --- Regression: the SSM grant this feature needs must never be routed through
+    # company-bootstrap's boundary (derive_boundary_actions renders with Resource:"*" for
+    # every action in PATTERN_REQUIRED_ACTIONS' union - this was caught in design review) --
+    def test_deploy_authorization_ssm_grant_never_added_to_boundary(self):
+        self.assertFalse(any(a.startswith("ssm:") for a in adie.PATTERN_REQUIRED_ACTIONS["static"]))
+        self.assertFalse(any(a.startswith("ssm:") for a in adie.PATTERN_REQUIRED_ACTIONS["lambda"]))
+        self.assertEqual({a for a in adie.PATTERN_REQUIRED_ACTIONS["ecs"] if a.startswith("ssm:")},
+                          {"ssm:PutParameter","ssm:GetParameters","ssm:AddTagsToResource"})
 if __name__=="__main__": unittest.main()

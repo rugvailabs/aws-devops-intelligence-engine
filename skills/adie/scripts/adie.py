@@ -21,7 +21,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc7"
+VERSION = "2.0.0-rc8"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -31,6 +31,7 @@ ACCOUNT = re.compile(r"^\d{12}$")
 PROFILE = re.compile(r"^[A-Za-z0-9_.@+=-]{1,128}$")
 BUCKET = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
 RDS_IDENTIFIER = re.compile(r"^[a-zA-Z][a-zA-Z0-9-]{0,62}$")
+GIT_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 COMPANY_ROLE_ARN = re.compile(r"^arn:aws:iam::(\d{12}):role/[A-Za-z0-9+=,.@_-]{1,64}$")
 PRINCIPAL_ARN = re.compile(r"^arn:aws:iam::\d{12}:(role|user)/[A-Za-z0-9+=,.@_/-]{1,256}$")
 PROTECTED = re.compile(rb"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bsk_live_[A-Za-z0-9]+")
@@ -629,6 +630,82 @@ def onboarding_status(cfg):
             "onboarded": bool(role_arn),
             "note": "Read-only. 'onboarded' reflects whether a company deployment role was found - "
                     "the permission-blocking prerequisite. The state bucket is separately needed only for staging/production."}
+
+def deploy_authorization_parameter_name(cfg):
+    return f"/adie/{cfg['account_id']}/{cfg['name']}/{cfg['environment']}/deploy-authorization"
+
+def authorize_deployment(p, cfg, branch, max_age_days=90):
+    # Standing authorization for routine CI application releases ONLY - never infra or
+    # IAM. Deliberately separate from approve()/checked_review()'s single-use, 60-minute
+    # mechanism (see those functions): a standing grant is a different shape, not a
+    # weaker version of the per-deployment one. The three GitHub Actions release
+    # templates are already structurally incapable of creating IAM principals or
+    # touching a resource outside what was baked into the file at render time (verified
+    # against release-policy.example.json and the templates themselves) - this record
+    # only ever gates whether a CI run is allowed to proceed at all. The SSM parameter it
+    # writes is the live source of truth the CI role reads; the local file is audit/
+    # status bookkeeping only. Deliberately NOT routed through company-bootstrap's
+    # PATTERN_REQUIRED_ACTIONS/boundary (which renders with Resource:"*" for every listed
+    # action) - the admin grants ssm:PutParameter/GetParameter/DeleteParameter scoped to
+    # this one parameter ARN out of band, same as the CI role's own read-only grant.
+    require(bool(GIT_BRANCH.fullmatch(branch)) and ".." not in branch, "Invalid branch name.")
+    require(isinstance(max_age_days, int) and 0 < max_age_days <= 365, "max_age_days must be between 1 and 365.")
+    pattern = current_pattern(p)
+    inv = verify_inventory(p, cfg)
+    ident = identity(cfg)
+    require(sys.stdin.isatty() and sys.stdout.isatty(), "Authorization requires a human interactive terminal; do not automate or pipe input.")
+    fp = fingerprint(inv)
+    challenge = f"AUTHORIZE DEPLOY {cfg['account_id']} {branch} {fp[:12]}"
+    output({"repository": cfg["repository"], "branch": branch, "pattern": pattern, "environment": cfg["environment"],
+            "max_age_days": max_age_days,
+            "warning": "This authorizes unattended CI deploys of routine application code pushed to this branch, "
+                       "until revoked or expired. It never authorizes infrastructure or IAM changes - those still "
+                       "require their own fresh approval every time, unchanged."})
+    require(input("Human only: type " + challenge + " : ").strip() == challenge, "Authorization declined.")
+    record = {"authorized": True, "repository": cfg["repository"], "branch": branch, "pattern": pattern,
+              "inventory_fingerprint": fp, "authorized_by": ident["arn"], "authorized_at": now().isoformat(),
+              "max_age_days": max_age_days}
+    p.save("deployment-authorization.json", record)
+    aws(cfg, "ssm", "put-parameter", "--name", deploy_authorization_parameter_name(cfg),
+        "--type", "String", "--overwrite", "--value", json.dumps(record))
+    p.log("DEPLOYMENT_AUTHORIZED", branch=branch, pattern=pattern)
+    return record
+
+def revoke_deployment_authorization(p, cfg):
+    # The safe direction, but kept on the same human-typed-challenge footing as every
+    # other AWS mutation in this file, for consistency - never special-cased as a
+    # "fast kill switch" without being explicitly asked for one.
+    pname = deploy_authorization_parameter_name(cfg)
+    try:
+        current = json.loads(aws(cfg, "ssm", "get-parameter", "--name", pname)["Parameter"]["Value"])
+    except (Refusal, ValueError, KeyError):
+        raise Refusal("No standing deployment authorization found to revoke.")
+    require(sys.stdin.isatty() and sys.stdout.isatty(), "Revocation requires a human interactive terminal; do not automate or pipe input.")
+    challenge = f"REVOKE DEPLOY {cfg['account_id']} {current.get('branch', '')}"
+    output({"repository": current.get("repository"), "branch": current.get("branch"), "pattern": current.get("pattern")})
+    require(input("Human only: type " + challenge + " : ").strip() == challenge, "Revocation declined.")
+    updated = {**current, "authorized": False, "revoked_at": now().isoformat()}
+    aws(cfg, "ssm", "put-parameter", "--name", pname, "--type", "String", "--overwrite", "--value", json.dumps(updated))
+    try: p.p("deployment-authorization.json").unlink()
+    except FileNotFoundError: pass
+    p.log("DEPLOYMENT_AUTHORIZATION_REVOKED", branch=current.get("branch"))
+    return {"revoked": True, "branch": current.get("branch")}
+
+def deployment_authorization_status(cfg):
+    # Read-only, informational only - never gates or mutates anything itself. The SSM
+    # parameter is the live source of truth that actually gates CI; this just lets a
+    # human inspect it without having to remember the raw aws ssm get-parameter call.
+    try:
+        record = json.loads(aws(cfg, "ssm", "get-parameter", "--name", deploy_authorization_parameter_name(cfg))["Parameter"]["Value"])
+    except (Refusal, ValueError, KeyError):
+        return {"found": False, "authorized": False, "note": "No standing deployment authorization found for this project/environment."}
+    expired = True
+    try:
+        age_days = (now() - dt.datetime.fromisoformat(record["authorized_at"])).days
+        expired = age_days > record.get("max_age_days", 90)
+    except (KeyError, ValueError):
+        expired = True
+    return {**record, "found": True, "authorized": bool(record.get("authorized")) and not expired, "expired": expired}
 
 def prepare_company_bootstrap(p, cfg, trusted_principal_arns, patterns):
     arns = trusted_principal_arn_list(trusted_principal_arns)
@@ -2522,14 +2599,23 @@ def github_check(p,c):
 # input (convention: tag/push keyed by commit SHA in a separate build job) instead of a local
 # build-output directory, so --artifact is accepted for CLI uniformity but unused for ecs.
 GITHUB_WORKFLOW_TEMPLATES = {
-    "static": {"asset":"github/static-deploy.yml.txt","uses_artifact_path":True,
+    "static": {"asset":"github/static-deploy.yml.txt","autodeploy_asset":"github/static-autodeploy.yml.txt","uses_artifact_path":True,
                "keys":{"@BUCKET@":"bucket","@DIST@":"distribution_id","@DOMAIN@":"domain"}},
-    "ecs": {"asset":"github/ecs-deploy.yml.txt","uses_artifact_path":False,
+    "ecs": {"asset":"github/ecs-deploy.yml.txt","autodeploy_asset":"github/ecs-autodeploy.yml.txt","uses_artifact_path":False,
             "keys":{"@CLUSTER@":"cluster_name","@SERVICE@":"service_name","@TASKFAMILY@":"task_family",
                     "@ECRREPO@":"ecr_repository_name","@ECRURL@":"ecr_repository_url","@ALBDNS@":"alb_dns_name"}},
-    "lambda": {"asset":"github/lambda-deploy.yml.txt","uses_artifact_path":True,
+    "lambda": {"asset":"github/lambda-deploy.yml.txt","autodeploy_asset":"github/lambda-autodeploy.yml.txt","uses_artifact_path":True,
                "keys":{"@FUNCTION@":"function_name","@ALIAS@":"alias_name","@APIENDPOINT@":"api_endpoint"}},
 }
+
+def verify_branch_protection(repository,branch):
+    # Read-only; "enforce protected release branches" for --auto-deploy is a real
+    # precondition checked here, not just a comment telling the admin to remember it.
+    try:
+        run(["gh","api",f"repos/{repository}/branches/{branch}/protection"])
+    except Refusal:
+        raise Refusal(f"Branch {branch!r} of {repository} has no branch protection configured. Configure required "
+                       "reviews/status checks in the GitHub repository settings before enabling --auto-deploy.")
 
 def github_template(p,c,a):
     pattern=current_pattern(p)
@@ -2541,13 +2627,29 @@ def github_template(p,c,a):
     require(re.fullmatch(r"arn:aws:iam::"+c["account_id"]+r":role/[A-Za-z0-9_+=,.@/-]{1,128}",a.role),"Role must belong to configured account.")
     if spec["uses_artifact_path"]:
         require(re.fullmatch(r"[A-Za-z0-9_./-]+",a.artifact) and ".." not in Path(a.artifact).parts and not a.artifact.startswith(("/", ".")),"Unsafe output directory.")
-    wf=(ASSETS/spec["asset"]).read_text(encoding="utf-8")
-    subs={"@ROLE@":a.role,"@REGION@":c["region"],"@ACCOUNT@":c["account_id"],"@ENV@":c["environment"],"@REPO@":c["repository"]}
+    auto_deploy=getattr(a,"auto_deploy",False)
+    asset=spec["asset"]
+    if auto_deploy:
+        # One-time standing authorization + protected branch replace the manual approve()
+        # that otherwise gates every release - infra/IAM are structurally untouched by
+        # these templates (see authorize_deployment's own comment), so no other runtime
+        # drift check is needed here; this is purely "is this CI run allowed to proceed."
+        status=deployment_authorization_status(c)
+        require(status["authorized"],f"No valid standing deployment authorization for {c['environment']!r}. "
+                "Run authorize-deployment first (it has expired or was revoked if one existed before).")
+        require(status.get("repository")==c["repository"] and status.get("branch")==gh["default_branch"] and status.get("pattern")==pattern,
+                "Standing authorization does not match this project's repository, branch or pattern. Re-run authorize-deployment.")
+        verify_branch_protection(c["repository"],gh["default_branch"])
+        asset=spec["autodeploy_asset"]
+    wf=(ASSETS/asset).read_text(encoding="utf-8")
+    subs={"@ROLE@":a.role,"@REGION@":c["region"],"@ACCOUNT@":c["account_id"],"@ENV@":c["environment"],"@REPO@":c["repository"],
+          "@NAME@":c["name"],"@BRANCH@":gh["default_branch"]}
     if spec["uses_artifact_path"]: subs["@ARTIFACT@"]=a.artifact
     for key,invkey in spec["keys"].items(): subs[key]=inv[invkey]
     for key,value in subs.items(): wf=wf.replace(key,value)
     dst=p.p(f"github-{pattern}-review.yml.txt"); dst.write_text(wf,encoding="utf-8")
-    return {"review_only":str(dst),"note":"No GitHub settings modified. Administrator must independently configure OIDC role trust and protected environment, review pinned actions, artifact provenance and browser validation. See 06-github.md."}
+    return {"review_only":str(dst),"auto_deploy":auto_deploy,
+            "note":"No GitHub settings modified. Administrator must independently configure OIDC role trust and protected environment, review pinned actions, artifact provenance and browser validation. See 06-github.md."}
 
 def prepare_github_pr(p,cfg,a):
     # Converts the previously review-only workflow template into a gated, executable step:
@@ -2667,6 +2769,9 @@ def parser():
     x=sub.add_parser("auto-bootstrap-company")
     x.add_argument("--patterns",default=",".join(sorted(EXECUTABLE_PATTERNS-{"company-bootstrap","terraform-state-bootstrap"})))
     sub.add_parser("onboarding-status")
+    x=sub.add_parser("authorize-deployment"); x.add_argument("--branch",required=True); x.add_argument("--max-age-days",type=int,default=90)
+    sub.add_parser("revoke-deployment-authorization")
+    sub.add_parser("deployment-authorization-status")
     for cmd in ("prepare-stop","prepare-start","prepare-backup"): sub.add_parser(cmd)
     x=sub.add_parser("prepare-scale"); x.add_argument("--desired-count",type=int,default=None)
     x.add_argument("--desired-size",type=int,default=None); x.add_argument("--min-size",type=int,default=None); x.add_argument("--max-size",type=int,default=None)
@@ -2675,7 +2780,9 @@ def parser():
     x=sub.add_parser("prepare-deploy"); x.add_argument("--artifact",required=True)
     x=sub.add_parser("approve"); x.add_argument("--kind",choices=["infra","release","rollback","stop","start","backup","scale","restore","github-pr","deploy"],required=True)
     x=sub.add_parser("github-template"); x.add_argument("--role",required=True); x.add_argument("--artifact",required=True)
+    x.add_argument("--auto-deploy",action="store_true",dest="auto_deploy")
     x=sub.add_parser("prepare-github-pr"); x.add_argument("--role",required=True); x.add_argument("--artifact",required=True)
+    x.add_argument("--auto-deploy",action="store_true",dest="auto_deploy")
     sub.add_parser("github-pr")
     x=sub.add_parser("price-check"); x.add_argument("--service",default="s3"); x.add_argument("--volume-type",default=None)
     x.add_argument("--resource",default="vcpu"); x.add_argument("--instance-class",default="db.t4g.micro"); x.add_argument("--engine",default="postgres")
@@ -2776,6 +2883,11 @@ def main(argv=None):
             elif a.cmd=="auto-bootstrap-company":
                 with p.lock(): result=auto_bootstrap_company(p,c,a.patterns)
             elif a.cmd=="onboarding-status": result=onboarding_status(c)
+            elif a.cmd=="authorize-deployment":
+                with p.lock(): result=authorize_deployment(p,c,a.branch,a.max_age_days)
+            elif a.cmd=="revoke-deployment-authorization":
+                with p.lock(): result=revoke_deployment_authorization(p,c)
+            elif a.cmd=="deployment-authorization-status": result=deployment_authorization_status(c)
             elif a.cmd=="tf-plan":
                 with p.lock(): result=prepare_tf_plan(p,c)
             elif a.cmd=="approve":
