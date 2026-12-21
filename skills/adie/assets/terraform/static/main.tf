@@ -168,8 +168,8 @@ resource "aws_cloudfront_distribution" "site" {
   viewer_certificate {
     cloudfront_default_certificate = !local.custom_domain
     acm_certificate_arn            = local.custom_domain ? aws_acm_certificate_validation.site[0].certificate_arn : null
-    ssl_support_method              = local.custom_domain ? "sni-only" : null
-    minimum_protocol_version        = local.custom_domain ? "TLSv1.2_2021" : null
+    ssl_support_method             = local.custom_domain ? "sni-only" : null
+    minimum_protocol_version       = local.custom_domain ? "TLSv1.2_2021" : null
   }
   lifecycle {
     prevent_destroy = true

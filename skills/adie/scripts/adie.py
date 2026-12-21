@@ -2488,7 +2488,9 @@ def _tf_apply_once(p, cfg, args, timeout):
     start = time.monotonic()
     while True:
         elapsed = time.monotonic() - start
-        if elapsed > timeout:
+        # >= not >: on Windows time.monotonic() has ~16ms resolution, so a 0s limit can read
+        # elapsed == 0.0 and would otherwise never be treated as expired.
+        if elapsed >= timeout:
             proc.kill(); proc.wait(); killed_by_timeout = True
             break
         try:
