@@ -318,14 +318,16 @@ PATTERN_REQUIRED_ACTIONS = {
             "logs:CreateLogGroup", "logs:TagLogGroup", "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy",
             "iam:PassRole", "iam:TagRole", "iam:GetRole", "ecs:CreateCluster", "ecs:TagResource", "ecs:DescribeClusters",
             "ec2:CreateSecurityGroup", "ec2:AuthorizeSecurityGroupIngress", "ec2:AuthorizeSecurityGroupEgress",
-            "ec2:DescribeSecurityGroups", "ec2:CreateTags", "elasticloadbalancing:CreateLoadBalancer",
+            "ec2:DescribeSecurityGroups", "ec2:CreateTags", "ec2:DescribeVpcs", "ec2:DescribeSubnets", "ec2:DescribeRouteTables",
+            "elasticloadbalancing:CreateLoadBalancer",
             "elasticloadbalancing:CreateTargetGroup", "elasticloadbalancing:CreateListener", "elasticloadbalancing:DescribeLoadBalancers",
             "elasticloadbalancing:AddTags", "ecs:RegisterTaskDefinition", "ecs:CreateService", "ecs:DescribeServices",
             "ecs:DescribeTaskDefinition", "ecs:UpdateService", "ssm:PutParameter", "ssm:GetParameters", "ssm:AddTagsToResource"],
     "dynamodb": ["dynamodb:CreateTable", "dynamodb:DescribeTable", "dynamodb:TagResource", "dynamodb:UpdateContinuousBackups"],
     "rds-postgres": ["rds:CreateDBInstance", "rds:CreateDBSubnetGroup", "rds:DescribeDBInstances", "rds:DescribeDBSubnetGroups",
                       "rds:AddTagsToResource", "ec2:CreateSecurityGroup", "ec2:AuthorizeSecurityGroupIngress",
-                      "ec2:DescribeSecurityGroups", "ec2:CreateTags", "secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret",
+                      "ec2:DescribeSecurityGroups", "ec2:CreateTags", "ec2:DescribeVpcs", "ec2:DescribeSubnets", "ec2:DescribeRouteTables",
+                      "secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret",
                       "rds:StopDBInstance", "rds:StartDBInstance", "rds:CreateDBSnapshot", "rds:RestoreDBInstanceFromDBSnapshot",
                       "rds:DescribeDBSnapshots", "rds:DescribeEvents"],
     "lambda": ["lambda:CreateFunction", "lambda:GetFunction", "lambda:TagResource", "lambda:PublishVersion", "lambda:CreateAlias",
@@ -339,6 +341,7 @@ PATTERN_REQUIRED_ACTIONS = {
     "github-oidc": ["iam:CreateRole", "iam:PutRolePolicy", "iam:TagRole", "iam:GetRole", "iam:GetOpenIDConnectProvider"],
     "ec2": ["ec2:RunInstances", "ec2:CreateSecurityGroup", "ec2:AuthorizeSecurityGroupIngress", "ec2:AuthorizeSecurityGroupEgress",
             "ec2:AllocateAddress", "ec2:AssociateAddress", "ec2:CreateTags", "ec2:DescribeInstances", "ec2:DescribeSecurityGroups",
+            "ec2:DescribeVpcs", "ec2:DescribeSubnets", "ec2:DescribeRouteTables",
             "ec2:DescribeAddresses", "ec2:DescribeInstanceStatus", "ec2:StopInstances", "ec2:StartInstances", "ec2:CreateImage",
             "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole", "iam:CreateInstanceProfile", "iam:AddRoleToInstanceProfile"],
     "lightsail": ["lightsail:CreateInstances", "lightsail:GetInstance", "lightsail:TagResource", "lightsail:OpenInstancePublicPorts",
@@ -349,7 +352,7 @@ PATTERN_REQUIRED_ACTIONS = {
     "bedrock-access": ["iam:CreatePolicy", "iam:TagPolicy", "iam:GetPolicy"],
     "eks": ["eks:CreateCluster", "eks:DescribeCluster", "eks:TagResource", "eks:CreateNodegroup", "eks:DescribeNodegroup",
             "eks:UpdateNodegroupConfig", "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole",
-            "iam:TagRole", "ec2:DescribeSubnets", "ec2:DescribeVpcs"],
+            "iam:TagRole", "ec2:DescribeSubnets", "ec2:DescribeVpcs", "ec2:DescribeRouteTables"],
     "terraform-state-bootstrap": ["s3:CreateBucket", "s3:PutBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
                                   "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutBucketPolicy", "s3:GetBucketPolicy",
                                   "s3:GetBucketTagging"],
@@ -1977,6 +1980,35 @@ def discover(p,c):
     info={"identity":ident,"tagged_arns":[x["ResourceARN"] for x in res.get("ResourceTagMappingList",[])],"complete":False,"note":"Tag-based regional discovery is incomplete; untagged, global and unsupported resources need separate review."}
     p.save("discovery.json",info); p.log("READ_ONLY_DISCOVERY"); return info
 
+def discover_network(cfg):
+    # Original P0 gap, never closed until now: no VPC/subnet/security-group discovery
+    # existed anywhere, so ecs/rds-postgres/ec2/eks all required already knowing these
+    # AWS resource IDs before --vpc-id/--subnet-id/etc. could even be typed - the #1 gap
+    # blocking the two most common real deployments (a container, a database). Read-only
+    # (zero billable resources); classifies public vs. private the correct way (whether
+    # the subnet's route table has a route to an Internet Gateway), never a guess.
+    identity(cfg)
+    vpcs=aws(cfg,"ec2","describe-vpcs").get("Vpcs",[])
+    result=[]
+    for vpc in vpcs:
+        vpc_id=vpc["VpcId"]
+        subnets=aws(cfg,"ec2","describe-subnets","--filters",f"Name=vpc-id,Values={vpc_id}").get("Subnets",[])
+        route_tables=aws(cfg,"ec2","describe-route-tables","--filters",f"Name=vpc-id,Values={vpc_id}").get("RouteTables",[])
+        main_table=next((rt for rt in route_tables if any(a.get("Main") for a in rt.get("Associations",[]))),None)
+        def table_for(subnet_id,route_tables=route_tables,main_table=main_table):
+            return next((rt for rt in route_tables if any(a.get("SubnetId")==subnet_id for a in rt.get("Associations",[]))),main_table)
+        def is_public(subnet_id):
+            rt=table_for(subnet_id)
+            return bool(rt) and any(str(r.get("GatewayId","")).startswith("igw-") for r in rt.get("Routes",[]))
+        security_groups=aws(cfg,"ec2","describe-security-groups","--filters",f"Name=vpc-id,Values={vpc_id}").get("SecurityGroups",[])
+        result.append({"vpc_id":vpc_id,"is_default":bool(vpc.get("IsDefault")),"cidr_block":vpc.get("CidrBlock"),
+                        "subnets":[{"subnet_id":s["SubnetId"],"availability_zone":s["AvailabilityZone"],"cidr_block":s["CidrBlock"],
+                                    "public":is_public(s["SubnetId"])} for s in subnets],
+                        "security_groups":[{"group_id":g["GroupId"],"group_name":g.get("GroupName"),"description":g.get("Description")} for g in security_groups]})
+    return {"vpcs":result,"note":"Read-only; nothing provisioned. Public/private is derived from each subnet's route table "
+            "(a route to an Internet Gateway means public) - verify before use, especially for a non-default VPC with custom routing. "
+            "No suitable VPC here means asking an administrator to provision one; ADIE does not silently create network infrastructure."}
+
 # Commercial-region "location" names the Pricing API filters require (verified AWS region
 # list); a region missing here refuses rather than guessing a possibly-wrong name.
 PRICING_LOCATIONS = {
@@ -2244,7 +2276,7 @@ def iam_template(p,c):
 
 def parser():
     pa=argparse.ArgumentParser(description=__doc__); pa.add_argument("--project",default="."); pa.add_argument("--version",action="version",version=VERSION); sub=pa.add_subparsers(dest="cmd",required=True)
-    for cmd in ("doctor","discover-profiles","bootstrap-terraform","inspect","discover","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","scale","restore","destroy","logs","preflight","deploy-all"): sub.add_parser(cmd)
+    for cmd in ("doctor","discover-profiles","bootstrap-terraform","inspect","discover","discover-network","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","scale","restore","destroy","logs","preflight","deploy-all"): sub.add_parser(cmd)
     x=sub.add_parser("init")
     for k in ("name","account","profile","region","repository"): x.add_argument("--"+k,required=True)
     x.add_argument("--environment",choices=["development","staging","production"],required=True); x.add_argument("--mode",choices=["new","existing"],required=True); x.add_argument("--budget",type=float,required=True); x.add_argument("--state-bucket",default="")
@@ -2325,6 +2357,7 @@ def main(argv=None):
             c=resolve_company_session(p,p.config())
             if a.cmd=="discover":
                 with p.lock(): result=discover(p,c)
+            elif a.cmd=="discover-network": result=discover_network(c)
             elif a.cmd=="plan":
                 with p.lock():
                     plan=plan_object(c,inspect(p.root),a); p.save("plan.json",plan); p.stage("PLANNED"); result=plan

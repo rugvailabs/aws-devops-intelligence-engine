@@ -2119,6 +2119,34 @@ class TestADIE(unittest.TestCase):
         with patch.object(adie,"locate_tool",side_effect=lambda n:(None,False) if n=="terraform" else ("/x",True)):
             result=adie.doctor()
         self.assertIn("bootstrap-terraform",result["terraform_missing_hint"])
+
+    # --- Original P0 gap: VPC/subnet/security-group discovery ----------------------
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_discover_network_classifies_public_and_private_subnets(self, aws, _):
+        vpcs_resp={"Vpcs":[{"VpcId":"vpc-1","IsDefault":True,"CidrBlock":"172.31.0.0/16"}]}
+        subnets_resp={"Subnets":[{"SubnetId":"subnet-pub","AvailabilityZone":"us-east-1a","CidrBlock":"172.31.1.0/24"},
+                                  {"SubnetId":"subnet-priv","AvailabilityZone":"us-east-1b","CidrBlock":"172.31.2.0/24"}]}
+        route_tables_resp={"RouteTables":[
+            {"Associations":[{"Main":True}],"Routes":[{"GatewayId":"local"}]},
+            {"Associations":[{"Main":False,"SubnetId":"subnet-pub"}],"Routes":[{"GatewayId":"local"},{"GatewayId":"igw-123"}]},
+        ]}
+        sg_resp={"SecurityGroups":[{"GroupId":"sg-1","GroupName":"default","Description":"default VPC security group"}]}
+        aws.side_effect=[vpcs_resp,subnets_resp,route_tables_resp,sg_resp]
+        result=adie.discover_network(CFG)
+        vpc=result["vpcs"][0]
+        self.assertTrue(vpc["is_default"])
+        subnets={s["subnet_id"]:s for s in vpc["subnets"]}
+        self.assertTrue(subnets["subnet-pub"]["public"])
+        self.assertFalse(subnets["subnet-priv"]["public"])
+        self.assertEqual(vpc["security_groups"][0]["group_id"],"sg-1")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws",return_value={"Vpcs":[]})
+    def test_discover_network_no_vpcs(self, aws, _):
+        result=adie.discover_network(CFG)
+        self.assertEqual(result["vpcs"],[])
+    def test_discover_network_cli_registered(self):
+        self.assertEqual(adie.parser().parse_args(["discover-network"]).cmd,"discover-network")
     def test_doctor_reports_hostname_and_home(self):
         result=adie.doctor()
         self.assertIn("hostname",result); self.assertIn("home",result)
