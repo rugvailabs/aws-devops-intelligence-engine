@@ -64,6 +64,23 @@ variable "secret_values" {
   default   = {}
   sensitive = true
 }
+variable "db_endpoint" {
+  # "host:port" (aws_db_instance.endpoint's own combined format) of an already-
+  # provisioned rds-postgres project this app is linked to. Empty/inert unless
+  # db_secret_arn is also set - see resolve_database_link() in adie.py, which reads
+  # these from the other project's own inventory/tfvars rather than asking the human
+  # to look them up by hand.
+  type    = string
+  default = ""
+}
+variable "db_name" {
+  type    = string
+  default = ""
+}
+variable "db_secret_arn" {
+  type    = string
+  default = ""
+}
 
 locals {
   runtime_check   = var.app_runtime == "node" ? "node" : "python3"
@@ -240,6 +257,22 @@ resource "aws_iam_role_policy" "instance_secrets" {
     }]
   })
 }
+resource "aws_iam_role_policy" "instance_database" {
+  # Automatic, auto-inferred database connectivity: the human reviews exactly which
+  # secret ARN is being granted (via the normal tf-plan/approve --kind infra review),
+  # the lookup itself is automatic - see resolve_database_link() in adie.py.
+  count = var.db_secret_arn != "" ? 1 : 0
+  name  = "${var.resource_name}-database"
+  role  = aws_iam_role.instance.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["secretsmanager:GetSecretValue"]
+      Resource = var.db_secret_arn
+    }]
+  })
+}
 
 # Bounded deploy mechanism (never AWS-RunShellScript's free-form commands): every
 # parameter is pattern-validated, the script itself is fixed/reviewed content baked in
@@ -277,6 +310,10 @@ resource "aws_ssm_document" "deploy" {
           exec_start      = local.exec_start
           has_secrets     = length(var.secrets) > 0
           secrets_path    = local.secrets_path
+          has_db          = var.db_secret_arn != ""
+          db_secret_arn   = var.db_secret_arn
+          db_endpoint     = var.db_endpoint
+          db_name         = var.db_name
         }))
       }
     }]

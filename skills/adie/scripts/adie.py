@@ -139,6 +139,12 @@ def ec2_runtime(value):
     require(v in ("node","python"),'app_runtime must be "node" or "python".')
     return v
 
+def secretsmanager_arn_or_empty(value):
+    v=str(value)
+    if not v: return v
+    require(bool(re.fullmatch(r"arn:aws:secretsmanager:[a-z0-9-]+:\d{12}:secret:[\w/+=.@-]+",v)),"Invalid Secrets Manager ARN.")
+    return v
+
 def ec2_entrypoint(value):
     # Relative path only, no symlink/path-escape tricks - this becomes a fixed,
     # reviewed systemd ExecStart line baked into the SSM deploy document at apply
@@ -147,6 +153,23 @@ def ec2_entrypoint(value):
     require(bool(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}",v)) and ".." not in v.split("/"),
             "Invalid app_entrypoint: a relative path, no leading slash, no \"..\".")
     return v
+
+def resolve_database_link(value):
+    # Automatic, auto-inferred database connectivity (not a manual secret-ARN/endpoint
+    # CLI flag): reads an already-provisioned rds-postgres project's own inventory/tfvars
+    # directly. The human still reviews exactly which secret ARN gets granted, in the
+    # normal tf-plan/approve --kind infra screen - inference removes the lookup, not the
+    # disclosure. Refuses clearly if the target isn't an rds-postgres project or isn't
+    # provisioned yet, rather than wiring in something that can't possibly be a database.
+    other_root=Path(value)
+    require(other_root.is_dir() and not other_root.is_symlink(),"--link-database must be an existing project directory.")
+    other=Project(other_root)
+    require(other.p("plan.json").is_file(),"--link-database project has not been planned yet.")
+    require(other.get("plan.json")["pattern"]=="rds-postgres","--link-database must point at an rds-postgres project; no other database pattern is supported yet.")
+    require(other.p("inventory.json").is_file(),"--link-database project is not provisioned yet (no inventory.json).")
+    inv=other.get("inventory.json")
+    tfvars=read_json(other.tf/"values.auto.tfvars.json")
+    return {"db_endpoint":inv["db_endpoint"],"db_name":tfvars["db_name"],"db_secret_arn":inv["db_secret_arn"]}
 
 # Pattern adapter registry: each entry wires one architecture pattern to its Terraform
 # template, allowed resource types and input variables. Adding a pattern here only makes
@@ -229,7 +252,8 @@ PATTERNS = {
         "required_vars": {"vpc_id": (str, str), "subnet_id": (str, str),
                            "app_port": (port_number, int), "app_runtime": (ec2_runtime, str), "app_entrypoint": (ec2_entrypoint, str)},
         "opt_vars": {"instance_type": (str, str, "t3.micro"), "root_volume_size": (int, int, 20),
-                     "secrets": (ecs_secret_names, list, ""), "secret_values": (ecs_secret_values, dict, "")},
+                     "secrets": (ecs_secret_names, list, ""), "secret_values": (ecs_secret_values, dict, ""),
+                     "db_endpoint": (str, str, ""), "db_name": (str, str, ""), "db_secret_arn": (secretsmanager_arn_or_empty, str, "")},
         "outputs": ("instance_id", "public_ip", "security_group_id", "instance_role_arn", "artifact_bucket", "deploy_document_name"),
     },
     "lightsail": {
@@ -2428,6 +2452,7 @@ def parser():
     x.add_argument("--instance-type",default="t3.micro"); x.add_argument("--root-volume-size",type=int,default=20)
     x.add_argument("--app-port",type=int,required=True); x.add_argument("--app-runtime",choices=["node","python"],required=True)
     x.add_argument("--app-entrypoint",required=True); x.add_argument("--secrets-file",default="")
+    x.add_argument("--link-database",default="")
     x=sub.add_parser("prepare-lightsail")
     x.add_argument("--bundle-id",default="nano_3_0"); x.add_argument("--blueprint-id",default="amazon_linux_2")
     x=sub.add_parser("prepare-amplify"); x.add_argument("--platform",default="WEB")
@@ -2515,9 +2540,10 @@ def main(argv=None):
                 if a.secrets_file:
                     secrets_path=Path(a.secrets_file); require(secrets_path.is_file() and not secrets_path.is_symlink(),"--secrets-file must be an existing, non-symlink file.")
                     secrets_text=secrets_path.read_text(encoding="utf-8")
+                db_link=resolve_database_link(a.link_database) if a.link_database else {"db_endpoint":"","db_name":"","db_secret_arn":""}
                 with p.lock(): result=prepare_infra("ec2",p,c,vpc_id=a.vpc_id,subnet_id=a.subnet_id,instance_type=a.instance_type,root_volume_size=a.root_volume_size,
                                                      app_port=a.app_port,app_runtime=a.app_runtime,app_entrypoint=a.app_entrypoint,
-                                                     secrets=secrets_text,secret_values=secrets_text)
+                                                     secrets=secrets_text,secret_values=secrets_text,**db_link)
             elif a.cmd=="prepare-lightsail":
                 with p.lock(): result=prepare_infra("lightsail",p,c,bundle_id=a.bundle_id,blueprint_id=a.blueprint_id)
             elif a.cmd=="prepare-amplify":

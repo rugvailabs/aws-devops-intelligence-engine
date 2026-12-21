@@ -16,6 +16,12 @@ aws ssm get-parameters-by-path --region ${region} --path "${secrets_path}" --rec
   printf '%s=%s\n' "$key" "$value" >> /opt/app/.env
 done
 %{ endif ~}
+%{ if has_db ~}
+db_creds=$(aws secretsmanager get-secret-value --region ${region} --secret-id "${db_secret_arn}" --query SecretString --output text)
+db_user=$(printf '%s' "$db_creds" | python3 -c 'import json,sys; print(json.load(sys.stdin)["username"])')
+db_pass=$(printf '%s' "$db_creds" | python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])')
+printf 'DATABASE_URL=postgresql://%s:%s@${db_endpoint}/${db_name}\n' "$db_user" "$db_pass" >> /opt/app/.env
+%{ endif ~}
 command -v nginx >/dev/null 2>&1 || dnf install -y nginx
 command -v ${runtime_check} >/dev/null 2>&1 || dnf install -y ${runtime_package}
 cat > /etc/systemd/system/adie-app.service <<'UNIT'

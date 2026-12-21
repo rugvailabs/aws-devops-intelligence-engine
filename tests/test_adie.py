@@ -1202,6 +1202,61 @@ class TestADIE(unittest.TestCase):
         ns=adie.parser().parse_args(["prepare-ec2","--vpc-id","vpc-1","--subnet-id","subnet-a","--app-port","3000",
                                       "--app-runtime","node","--app-entrypoint","server.js","--secrets-file","secrets.json"])
         self.assertEqual(ns.secrets_file,"secrets.json")
+    # --- GIndustries priority: database connectivity, auto-inferred for EC2 -------
+    def other_rds_project(self,provisioned=True):
+        other_root=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,other_root,ignore_errors=True)
+        other=adie.Project(other_root); other.dir.mkdir()
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="rds-postgres"))
+        other.save("plan.json",plan)
+        if provisioned:
+            other.tf.mkdir(parents=True)
+            adie.write_json(other.tf/"values.auto.tfvars.json",{"db_name":"appdb"})
+            other.save("inventory.json",{"config":adie.fingerprint(CFG),"db_instance_identifier":"x",
+                        "db_endpoint":"db.example.internal:5432","db_secret_arn":"arn:aws:secretsmanager:ap-south-1:123456789012:secret:x-abc123",
+                        "db_security_group_id":"sg-1"})
+        return other_root
+    def test_resolve_database_link_reads_other_project(self):
+        other_root=self.other_rds_project()
+        link=adie.resolve_database_link(str(other_root))
+        self.assertEqual(link["db_endpoint"],"db.example.internal:5432"); self.assertEqual(link["db_name"],"appdb")
+        self.assertTrue(link["db_secret_arn"].startswith("arn:aws:secretsmanager:"))
+    def test_resolve_database_link_refuses_wrong_pattern(self):
+        other_root=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,other_root,ignore_errors=True)
+        other=adie.Project(other_root); other.dir.mkdir()
+        other.save("plan.json",adie.plan_object(CFG,adie.inspect(self.root),args(pattern="dynamodb")))
+        with self.assertRaisesRegex(adie.Refusal,"rds-postgres"):
+            adie.resolve_database_link(str(other_root))
+    def test_resolve_database_link_refuses_not_provisioned(self):
+        other_root=self.other_rds_project(provisioned=False)
+        with self.assertRaisesRegex(adie.Refusal,"not provisioned"):
+            adie.resolve_database_link(str(other_root))
+    def test_secretsmanager_arn_or_empty_accepts_empty_and_rejects_garbage(self):
+        self.assertEqual(adie.secretsmanager_arn_or_empty(""),"")
+        with self.assertRaises(adie.Refusal):
+            adie.secretsmanager_arn_or_empty("not-an-arn")
+    def test_prepare_ec2_with_database_link_round_trip(self):
+        self.planned_ec2()
+        result=adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a",app_port=3000,app_runtime="node",app_entrypoint="server.js",
+                                   db_endpoint="db.example.internal:5432",db_name="appdb",db_secret_arn="arn:aws:secretsmanager:ap-south-1:123456789012:secret:x-abc123")
+        v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
+        self.assertEqual(v["db_endpoint"],"db.example.internal:5432"); self.assertEqual(v["db_name"],"appdb")
+        self.assertIn("terraform_directory",result)
+    def test_ec2_link_database_cli_flag_registered(self):
+        ns=adie.parser().parse_args(["prepare-ec2","--vpc-id","vpc-1","--subnet-id","subnet-a","--app-port","3000",
+                                      "--app-runtime","node","--app-entrypoint","server.js","--link-database","../other"])
+        self.assertEqual(ns.link_database,"../other")
+    @patch.object(adie,"identity",return_value=IDENT)
+    def test_prepare_ec2_cli_auto_links_database(self, _):
+        other_root=self.other_rds_project()
+        self.planned_ec2()
+        captured=io.StringIO()
+        with redirect_stdout(captured):
+            rc=adie.main(["--project",str(self.root),"prepare-ec2","--vpc-id","vpc-1","--subnet-id","subnet-a","--app-port","3000",
+                          "--app-runtime","node","--app-entrypoint","server.js","--link-database",str(other_root)])
+        self.assertEqual(rc,0)
+        v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
+        self.assertEqual(v["db_endpoint"],"db.example.internal:5432"); self.assertEqual(v["db_name"],"appdb")
+
     def test_run_ssm_deploy_bounded_polls_never_succeeding(self):
         with patch.object(adie,"aws") as aws, patch.object(adie.time,"sleep") as sleep:
             aws.side_effect=[{"Command":{"CommandId":"cmd-3"}}]+[{"Status":"InProgress"}]*adie.SSM_DEPLOY_MAX_POLLS
