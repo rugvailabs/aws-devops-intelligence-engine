@@ -33,6 +33,15 @@ COMPANY_ROLE_ARN = re.compile(r"^arn:aws:iam::(\d{12}):role/[A-Za-z0-9+=,.@_-]{1
 PRINCIPAL_ARN = re.compile(r"^arn:aws:iam::\d{12}:(role|user)/[A-Za-z0-9+=,.@_/-]{1,256}$")
 PROTECTED = re.compile(rb"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bsk_live_[A-Za-z0-9]+")
 
+def normalize_slug(raw):
+    # GIndustries gap #2: an uppercase (or otherwise off-convention) project name was
+    # rejected outright with no path forward. Lowercase + collapse any run of characters
+    # SLUG doesn't allow into a single hyphen, so "My App!" -> "my-app" instead of a dead
+    # end - still refused by validate_config's SLUG check below if truly unfixable (e.g.
+    # starts with a digit), which stays a clear, correct refusal, not a silent coercion.
+    s = re.sub(r"[^a-z0-9-]+", "-", str(raw).strip().lower()).strip("-")
+    return re.sub(r"-{2,}", "-", s)
+
 class Refusal(Exception): pass
 
 def require(ok, msg):
@@ -327,6 +336,14 @@ PATTERN_REQUIRED_ACTIONS = {
             "eks:UpdateNodegroupConfig", "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole",
             "iam:TagRole", "ec2:DescribeSubnets", "ec2:DescribeVpcs"],
 }
+# GIndustries gap #3: discover() (below) calls resourcegroupstaggingapi:GetResources for
+# every pattern, not just static - but tag:GetResources was only ever listed for static,
+# so preflight could never catch this gap for any other pattern before a real discover()
+# call failed with AccessDenied. Every pattern with a non-empty action list needs it;
+# mongodb-atlas stays genuinely empty (Atlas's own API-key auth, not AWS IAM at all).
+for _actions in PATTERN_REQUIRED_ACTIONS.values():
+    if _actions and "tag:GetResources" not in _actions: _actions.append("tag:GetResources")
+del _actions
 
 def preflight_permissions(cfg, pattern):
     # Read-only (iam:SimulatePrincipalPolicy mutates nothing); the real authorization
@@ -339,11 +356,28 @@ def preflight_permissions(cfg, pattern):
     ident = identity(cfg)
     tags = session_tags(cfg)
     context_entries = [f"ContextKeyName=aws:PrincipalTag/{k},ContextKeyValues={v},ContextKeyType=string" for k, v in tags.items()]
-    result = aws(cfg, "iam", "simulate-principal-policy", "--policy-source-arn", ident["arn"],
-                 "--action-names", *actions, "--context-entries", *context_entries)
+    try:
+        result = aws(cfg, "iam", "simulate-principal-policy", "--policy-source-arn", ident["arn"],
+                     "--action-names", *actions, "--context-entries", *context_entries)
+    except Refusal:
+        # Fail open on the CHECK itself failing (e.g. this identity lacks
+        # iam:SimulatePrincipalPolicy, which isn't guaranteed outside company-bootstrap's
+        # boundary) - never turn "preflight now also runs for plain profiles" into a new
+        # blocker for every plain-profile project that lacks this one meta-permission.
+        # A real permission gap in the simulated actions themselves still fails closed below.
+        return {"pattern": pattern, "checked_actions": actions, "result": "SKIPPED_UNAVAILABLE",
+                "note": "Could not run the permission simulation itself (this identity may lack iam:SimulatePrincipalPolicy). "
+                        "This does not confirm permissions are sufficient - only that this check could not run."}
     denied = sorted({r["EvalActionName"] for r in result.get("EvaluationResults", []) if r.get("EvalDecision") != "allowed"})
+    # GIndustries gaps #4/#5: this used to only run when company_role_arn was set, so a
+    # plain-profile project (the common case before company-bootstrap is adopted) got
+    # zero pre-apply permission checking - a missing or misscoped manually-attached IAM
+    # policy only ever surfaced as a partial `terraform apply` failure. Now runs for any
+    # identity; the guidance differs because the fix differs (a boundary vs. a policy).
+    guidance = ("the deployment role's boundary may not cover this pattern yet" if cfg.get("company_role_arn") else
+                "the AWS identity's own attached/inline IAM policy is missing these - ask whoever manages this AWS account to grant them, matching this project's resource-naming convention (adie-{account_id}-{name}-{environment})")
     require(not denied, f"Preflight refused: missing permission(s) for pattern {pattern!r}: {denied}. "
-                        "Contact your administrator - the deployment role's boundary may not cover this pattern yet.")
+                        f"Contact your administrator - {guidance}.")
     return {"pattern": pattern, "checked_actions": actions, "result": "ALLOWED"}
 
 def trusted_principal_arn_list(value):
@@ -428,7 +462,18 @@ def clean_env(config=None):
 # resolvable via PATH. Covers the common "just installed, didn't reopen the terminal"
 # case (PATH changes do not apply to an already-open shell) without claiming to solve
 # this for every tool - only ones with one official, predictable install location.
-WINDOWS_FALLBACK_TOOL_PATHS = {"aws": [r"C:\Program Files\Amazon\AWSCLIV2\aws.exe"]}
+WINDOWS_FALLBACK_TOOL_PATHS = {
+    "aws": [r"C:\Program Files\Amazon\AWSCLIV2\aws.exe"],
+    # GIndustries gap #8: shutil.which() only sees what's on *this* process's inherited
+    # PATH - a Terraform installed via a no-admin-rights method (Scoop, a manual zip
+    # unpacked by hand, or the user-local ~/.adie/bin ADIE itself may place a binary in)
+    # is real and usable but invisible to Git Bash/PowerShell until the terminal is
+    # reopened. Check the well-known no-admin install locations directly, same spirit as
+    # the existing aws.exe fallback above - presence only, never claims a version is safe.
+    "terraform": [str(Path.home() / ".adie" / "bin" / "terraform.exe"),
+                  str(Path.home() / "scoop" / "shims" / "terraform.exe"),
+                  r"C:\ProgramData\chocolatey\bin\terraform.exe"],
+}
 
 def locate_tool(name):
     # Returns (path_or_None, found_on_path). A path with found_on_path=False means the
@@ -780,12 +825,21 @@ def verify_state_bucket(cfg):
 def prepare_infra(pattern,p,cfg,**opts):
     spec=pattern_spec(pattern)
     assert_plan(p,cfg)
-    # Preflight only applies under the company-bootstrap model (a permission boundary
-    # actually exists to check against); a plain profile-based project is unaffected,
-    # same as every other company_role_arn-gated addition in this file.
-    if cfg.get("company_role_arn"): preflight_permissions(cfg,pattern)
     require(not p.tf.exists(),"Terraform directory already exists; inspect/reconcile, do not overwrite.")
-    require(cfg["environment"]=="development" or cfg.get("state_bucket"),"Staging/production require administrator-provisioned encrypted remote state bucket.")
+    # GIndustries gap #6: refuse clearly with a concrete next step rather than leaving
+    # staging/production silently blocked with no path forward - ask an administrator to
+    # either run company-bootstrap's Terraform-state-bootstrap pattern (see ADMIN-GUIDE.md)
+    # or hand over an already-provisioned encrypted remote state bucket. Never silently
+    # fall back to development - that's a human workaround this message should prevent.
+    require(cfg["environment"]=="development" or cfg.get("state_bucket"),
+            "Staging/production require an administrator-provisioned encrypted remote state bucket. "
+            "Ask your administrator to provision one (see docs/ADMIN-GUIDE.md) and pass it via --state-bucket; "
+            "do not switch --environment to development as a workaround.")
+    # GIndustries gaps #4/#5 are closed one step later, in prepare_tf_plan() below - that
+    # step already requires a working AWS identity unconditionally (identity(cfg) is
+    # called there regardless of company_role_arn) and is mandatory before any apply, so
+    # running preflight there catches the same problem without making this earlier, purely
+    # local preparation step depend on live AWS access too.
     name=spec["resource_name"](cfg)
     require(BUCKET.fullmatch(name),"Generated resource name invalid; use shorter project name.")
     p.tf.mkdir(parents=True)
@@ -827,7 +881,7 @@ def verify_tf_inputs(p,cfg):
 
 def prepare_tf_plan(p,cfg):
     plan=assert_plan(p,cfg); ident=identity(cfg); pattern=plan["pattern"]; verify_infra_inputs(pattern,p,cfg)
-    if cfg.get("company_role_arn"): preflight_permissions(cfg,pattern)
+    preflight_permissions(cfg,pattern)
     verify_state_bucket(cfg)
     tf_run(p,cfg,"init","-input=false","-no-color")
     tf_run(p,cfg,"validate","-no-color")
@@ -1638,11 +1692,39 @@ def discover_profiles():
 
 def init(p,a):
     require(not p.p("project.json").exists(),"Already initialized; review config before any change.")
-    c=validate_config({"name":a.name,"account_id":a.account,"profile":a.profile,"region":a.region,"repository":a.repository,"environment":a.environment,"mode":a.mode,"currency":"USD","monthly_limit":a.budget,"state_bucket":a.state_bucket,"company_role_arn":a.company_role_arn})
+    c=validate_config({"name":normalize_slug(a.name),"account_id":a.account,"profile":a.profile,"region":a.region,"repository":a.repository,"environment":a.environment,"mode":a.mode,"currency":"USD","monthly_limit":a.budget,"state_bucket":a.state_bucket,"company_role_arn":a.company_role_arn})
     ig=p.root/".gitignore"; require(not ig.is_symlink(),"Unsafe .gitignore.")
     old=ig.read_text(encoding="utf-8") if ig.exists() else ""
     if ".adie/" not in old.splitlines(): ig.write_text(old.rstrip()+"\n.adie/\n",encoding="utf-8")
-    p.dir.mkdir(mode=0o700,exist_ok=True); p.save("project.json",c); p.stage("INITIALIZED"); return c
+    p.dir.mkdir(mode=0o700,exist_ok=True); p.save("project.json",c); p.stage("INITIALIZED")
+    result=dict(c)
+    # GIndustries gap #9: a profile's own configured default region silently differing
+    # from --region caused a region conflict discovered only later. Not fatal - one
+    # profile legitimately spans multiple regions/projects - but surfaced immediately
+    # here instead of staying invisible until resources turn up in the "wrong" place.
+    profile_region=_configure_get(c["profile"],"region")
+    if profile_region and REGION.fullmatch(profile_region) and profile_region!=c["region"]:
+        result["warnings"]=[f"Profile {c['profile']!r} is configured for region {profile_region!r}, "
+                             f"but this project will use {c['region']!r}. If unintended, re-run init with --region {profile_region}."]
+    return result
+
+def update_config(p,a):
+    # GIndustries gap #15: no update mechanism existed, so even a one-field change (raise
+    # the budget, wire in a company_role_arn adopted after init, correct the repository)
+    # meant hand-editing .adie/project.json directly - bypassing validate_config entirely
+    # and risking a config/fingerprint drift the rest of ADIE assumes can't happen.
+    # Reads the raw on-disk config via p.config(), never a session-augmented runtime
+    # dict, which may carry ephemeral temporary credentials that must never be persisted.
+    current=p.config()
+    updates={}
+    if a.monthly_limit is not None: updates["monthly_limit"]=a.monthly_limit
+    if a.state_bucket is not None: updates["state_bucket"]=a.state_bucket
+    if a.company_role_arn is not None: updates["company_role_arn"]=a.company_role_arn
+    if a.repository is not None: updates["repository"]=a.repository
+    require(updates,"update requires at least one of --monthly-limit, --state-bucket, --company-role-arn, --repository.")
+    merged=validate_config({**current,**updates})
+    p.save("project.json",merged); p.stage("CONFIG_UPDATED",fields=sorted(updates))
+    return merged
 
 def report(p):
     result={"version":VERSION}
@@ -2012,11 +2094,14 @@ def iam_template(p,c):
 
 def parser():
     pa=argparse.ArgumentParser(description=__doc__); pa.add_argument("--project",default="."); pa.add_argument("--version",action="version",version=VERSION); sub=pa.add_subparsers(dest="cmd",required=True)
-    for cmd in ("doctor","discover-profiles","inspect","discover","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","scale","restore","destroy","logs","update","preflight","deploy-all"): sub.add_parser(cmd)
+    for cmd in ("doctor","discover-profiles","inspect","discover","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","scale","restore","destroy","logs","preflight","deploy-all"): sub.add_parser(cmd)
     x=sub.add_parser("init")
     for k in ("name","account","profile","region","repository"): x.add_argument("--"+k,required=True)
     x.add_argument("--environment",choices=["development","staging","production"],required=True); x.add_argument("--mode",choices=["new","existing"],required=True); x.add_argument("--budget",type=float,required=True); x.add_argument("--state-bucket",default="")
     x.add_argument("--company-role-arn",default="")
+    x=sub.add_parser("update")
+    x.add_argument("--monthly-limit",type=float,default=None); x.add_argument("--state-bucket",default=None)
+    x.add_argument("--company-role-arn",default=None); x.add_argument("--repository",default=None)
     x=sub.add_parser("plan"); x.add_argument("--pattern",choices=["static","ecs","dynamodb","rds-postgres","lambda","github-oidc","ec2","lightsail","amplify","mongodb-atlas","bedrock-access","eks","company-bootstrap","guided"],required=True); x.add_argument("--estimate",type=float,required=True); x.add_argument("--priced-on",required=True); x.add_argument("--source",required=True); x.add_argument("--assumptions",required=True)
     x=sub.add_parser("prepare-static"); x.add_argument("--spa",action="store_true")
     x.add_argument("--domain-name",default=""); x.add_argument("--hosted-zone-id",default="")
@@ -2077,6 +2162,10 @@ def main(argv=None):
         elif a.cmd=="inspect": result=inspect(p.root)
         elif a.cmd=="init":
             with p.lock(): result=init(p,a)
+        elif a.cmd=="update":
+            # Local-only, never assumes a company role just to edit project.json - see
+            # update_config()'s own comment on why it reads p.config() directly.
+            with p.lock(): result=update_config(p,a)
         elif a.cmd=="report": result=report(p)
         else:
             c=resolve_company_session(p,p.config())
@@ -2087,7 +2176,6 @@ def main(argv=None):
                     plan=plan_object(c,inspect(p.root),a); p.save("plan.json",plan); p.stage("PLANNED"); result=plan
             elif a.cmd=="estimate": result=p.get("plan.json")["cost"]
             elif a.cmd=="preflight":
-                require(c.get("company_role_arn"),"preflight only applies under the company-bootstrap model; no company_role_arn is configured for this project.")
                 result=preflight_permissions(c,p.get("plan.json")["pattern"])
             elif a.cmd=="prepare-static":
                 with p.lock(): result=prepare_static(p,c,a.spa,a.domain_name,a.hosted_zone_id)

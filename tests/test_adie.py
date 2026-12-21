@@ -1989,6 +1989,15 @@ class TestADIE(unittest.TestCase):
     @patch.object(adie.shutil,"which",return_value=None)
     def test_locate_tool_no_windows_fallback_on_other_platforms(self, which):
         self.assertEqual(adie.locate_tool("aws"),(None,False))
+    @patch.object(adie.sys,"platform","win32")
+    @patch.object(adie.shutil,"which",return_value=None)
+    def test_locate_tool_windows_fallback_finds_terraform(self, which):
+        # GIndustries gap #8: a no-admin-rights Terraform install (Scoop, a manual
+        # unzip, or ADIE's own future ~/.adie/bin bootstrap) is invisible to Git
+        # Bash/PowerShell PATH until the terminal reopens - check known locations directly.
+        with patch.object(adie.Path,"is_file",return_value=True):
+            path,on_path=adie.locate_tool("terraform")
+        self.assertFalse(on_path); self.assertIn("terraform",path.lower())
     def test_doctor_reports_hostname_and_home(self):
         result=adie.doctor()
         self.assertIn("hostname",result); self.assertIn("home",result)
@@ -2157,6 +2166,57 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(c["company_role_arn"],"arn:aws:iam::123456789012:role/adie-deploy-development")
         self.assertEqual(p2.get("project.json")["company_role_arn"],a.company_role_arn)
 
+    # --- GIndustries gap #2: automatic project-name normalization ------------------
+    def test_normalize_slug_lowercases_and_collapses(self):
+        self.assertEqual(adie.normalize_slug("My App!"),"my-app")
+        self.assertEqual(adie.normalize_slug("Demo__Project"),"demo-project")
+        self.assertEqual(adie.normalize_slug("already-ok"),"already-ok")
+    def test_init_normalizes_uppercase_name(self):
+        root2=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,root2,ignore_errors=True)
+        p2=adie.Project(root2)
+        a=argparse.Namespace(name="GIndustries App",account="123456789012",profile="sandbox",region="ap-south-1",repository="example/demo",
+                              environment="development",mode="new",budget=30,state_bucket="",company_role_arn="")
+        with patch.object(adie,"run",return_value=""):
+            c=adie.init(p2,a)
+        self.assertEqual(c["name"],"gindustries-app")
+
+    # --- GIndustries gap #9: region-conflict surfacing, non-fatal ------------------
+    def test_init_warns_on_profile_region_mismatch(self):
+        root2=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,root2,ignore_errors=True)
+        p2=adie.Project(root2)
+        a=argparse.Namespace(name="demo",account="123456789012",profile="sandbox",region="ap-south-1",repository="example/demo",
+                              environment="development",mode="new",budget=30,state_bucket="",company_role_arn="")
+        with patch.object(adie,"run",return_value="us-east-1\n"):
+            c=adie.init(p2,a)
+        self.assertIn("warnings",c); self.assertIn("us-east-1",c["warnings"][0]); self.assertIn("ap-south-1",c["warnings"][0])
+    def test_init_no_warning_when_region_matches(self):
+        root2=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,root2,ignore_errors=True)
+        p2=adie.Project(root2)
+        a=argparse.Namespace(name="demo",account="123456789012",profile="sandbox",region="ap-south-1",repository="example/demo",
+                              environment="development",mode="new",budget=30,state_bucket="",company_role_arn="")
+        with patch.object(adie,"run",return_value="ap-south-1\n"):
+            c=adie.init(p2,a)
+        self.assertNotIn("warnings",c)
+
+    # --- GIndustries gap #15: project.json update mechanism ------------------------
+    def test_update_config_cli_registered(self):
+        ns=adie.parser().parse_args(["update","--monthly-limit","50"])
+        self.assertEqual(ns.cmd,"update"); self.assertEqual(ns.monthly_limit,50.0); self.assertIsNone(ns.state_bucket)
+    def test_update_config_requires_at_least_one_field(self):
+        a=argparse.Namespace(monthly_limit=None,state_bucket=None,company_role_arn=None,repository=None)
+        with self.assertRaisesRegex(adie.Refusal,"at least one"):
+            adie.update_config(self.p,a)
+    def test_update_config_merges_and_persists(self):
+        a=argparse.Namespace(monthly_limit=99.0,state_bucket=None,company_role_arn=None,repository=None)
+        merged=adie.update_config(self.p,a)
+        self.assertEqual(merged["monthly_limit"],99.0)
+        self.assertEqual(self.p.get("project.json")["monthly_limit"],99.0)
+        self.assertEqual(self.p.get("project.json")["name"],CFG["name"])
+    def test_update_config_rejects_invalid_merged_value(self):
+        a=argparse.Namespace(monthly_limit=-5.0,state_bucket=None,company_role_arn=None,repository=None)
+        with self.assertRaises(adie.Refusal):
+            adie.update_config(self.p,a)
+
     # --- Permission preflight: PATTERN_REQUIRED_ACTIONS completeness ---------------
     def test_pattern_required_actions_covers_every_executable_pattern(self):
         # company-bootstrap is exempt: preflight_permissions() checks whether an
@@ -2164,6 +2224,12 @@ class TestADIE(unittest.TestCase):
         # isn't meaningful for bootstrapping the boundary itself, which the admin runs
         # with their own direct AWS access, not a company_role_arn session.
         self.assertEqual(set(adie.PATTERN_REQUIRED_ACTIONS),adie.EXECUTABLE_PATTERNS-{"company-bootstrap"})
+    def test_tag_get_resources_covers_every_pattern_discover_needs_it_for(self):
+        # GIndustries gap #3: discover() calls resourcegroupstaggingapi:GetResources for
+        # every pattern, not just static - every non-empty action list must include it
+        # (mongodb-atlas stays genuinely empty: Atlas's own API-key auth, not AWS IAM).
+        for pattern,actions in adie.PATTERN_REQUIRED_ACTIONS.items():
+            if actions: self.assertIn("tag:GetResources",actions,pattern)
     def test_pattern_required_actions_are_service_colon_action_shaped(self):
         for pattern,actions in adie.PATTERN_REQUIRED_ACTIONS.items():
             for action in actions:
@@ -2195,19 +2261,21 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(result["result"],"SKIPPED_NOT_APPLICABLE")
         aws.assert_not_called()
 
-    # --- Permission preflight wiring: only active under the company-role model ----
+    # --- Permission preflight wiring: GIndustries #4/#5 - now runs for every identity,
+    # not just company-role ones, so a plain-profile project's manually-attached IAM
+    # policy gets the same fail-fast check a company-role project always had. -----------
     @patch.object(adie,"identity",return_value=IDENT)
-    @patch.object(adie,"preflight_permissions")
+    @patch.object(adie,"preflight_permissions",return_value={"result":"ALLOWED"})
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_infra_inputs",return_value={})
     @patch.object(adie,"verify_state_bucket")
     @patch.object(adie,"check_changes",return_value=[])
-    def test_prepare_tf_plan_skips_preflight_without_company_role_arn(self, _cc, _vsb, _vii, tf_run, preflight, _ident):
+    def test_prepare_tf_plan_runs_preflight_without_company_role_arn(self, _cc, _vsb, _vii, tf_run, preflight, _ident):
         self.p.tf.mkdir(parents=True); (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
         tf_run.return_value='{"resource_changes":[]}'
         self.planned()
         adie.prepare_tf_plan(self.p,CFG)
-        preflight.assert_not_called()
+        preflight.assert_called_once_with(CFG,"static")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"preflight_permissions",return_value={"result":"ALLOWED"})
     @patch.object(adie,"tf_run")
@@ -2220,14 +2288,22 @@ class TestADIE(unittest.TestCase):
         self.p.save("plan.json",adie.plan_object(self.CC,adie.inspect(self.root),args()))
         adie.prepare_tf_plan(self.p,self.CC)
         preflight.assert_called_once_with(self.CC,"static")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_preflight_permissions_fails_open_when_simulate_call_itself_refused(self,aws,_ident):
+        aws.side_effect=adie.Refusal("aws command failed (code 255).")
+        result=adie.preflight_permissions(CFG,"dynamodb")
+        self.assertEqual(result["result"],"SKIPPED_UNAVAILABLE")
     def test_preflight_cli_registered(self):
         self.assertEqual(adie.parser().parse_args(["preflight"]).cmd,"preflight")
-    def test_preflight_cli_refuses_without_company_role_arn(self):
+    @patch.object(adie,"preflight_permissions",return_value={"result":"ALLOWED"})
+    def test_preflight_cli_works_without_company_role_arn(self,preflight):
         self.planned()
         captured=io.StringIO()
         with patch.object(adie,"identity",return_value=IDENT), redirect_stdout(captured):
             rc=adie.main(["--project",str(self.root),"preflight"])
-        self.assertNotEqual(rc,0)
+        self.assertEqual(rc,0)
+        preflight.assert_called_once_with(CFG,"static")
 
     # --- Deploy collapse: one review/approval covering infra + initial release ----
     @patch.object(adie,"identity",return_value=IDENT)
