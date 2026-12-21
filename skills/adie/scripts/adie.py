@@ -648,13 +648,30 @@ def _tf_json_failure_detail(stdout):
     if error_summaries: detail += " Error summary: " + " | ".join(sorted(error_summaries)) + "."
     return detail
 
-def run(args, cwd=None, config=None, timeout=90, diagnose_json=False):
+# Bounded failure recovery: a narrow, recognized-transient class of AWS-side failure
+# (throttling, service unavailability, a dropped connection) is retried a small capped
+# number of times - never a business-judgment refusal, never any other tool's failure
+# (git/terraform keep zero retry, exactly as before - this is opt-in per run() call,
+# off by default). stderr is inspected only to classify; never echoed anywhere.
+AWS_TRANSIENT_ERROR_RE = re.compile(r"Throttling|RequestLimitExceeded|TooManyRequestsException|"
+                                     r"ServiceUnavailable|RequestTimeout|Could not connect to the endpoint URL|"
+                                     r"Connection reset by peer")
+AWS_TRANSIENT_MAX_RETRIES = 3
+AWS_TRANSIENT_BACKOFF_SECONDS = 2
+
+def run(args, cwd=None, config=None, timeout=90, diagnose_json=False, retry_transient=False):
     tool, _ = locate_tool(args[0])
     require(tool, f"Missing tool: {args[0]}. Run doctor.")
-    try:
-        proc = subprocess.run([tool, *args[1:]], cwd=cwd, env=clean_env(config), capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise Refusal(f"{args[0]} timed out; reconcile before retrying.")
+    attempts = AWS_TRANSIENT_MAX_RETRIES+1 if retry_transient else 1
+    proc=None
+    for attempt in range(attempts):
+        try:
+            proc = subprocess.run([tool, *args[1:]], cwd=cwd, env=clean_env(config), capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise Refusal(f"{args[0]} timed out; reconcile before retrying.")
+        if proc.returncode == 0 or attempt == attempts-1 or not AWS_TRANSIENT_ERROR_RE.search(proc.stderr or ""):
+            break
+        time.sleep(AWS_TRANSIENT_BACKOFF_SECONDS*(attempt+1))
     # Do not print raw stderr: it may contain credentials, tokens or customer data.
     detail = _tf_json_failure_detail(proc.stdout) if diagnose_json and proc.returncode != 0 else ""
     require(proc.returncode == 0, f"{args[0]} command failed (code {proc.returncode}).{detail} Review sanitized local diagnostics; do not retry blindly.")
@@ -670,7 +687,7 @@ def aws(cfg, *args, timeout=90, json_result=True, region=None):
     # chain, which would silently ignore the temporary session and fall back to the
     # operator's base profile instead.
     base = ["aws"] if cfg.get("_session_access_key_id") else ["aws", "--profile", cfg["profile"]]
-    raw = run([*base, "--region", region or cfg["region"], "--no-cli-pager", "--output", "json", *args], config=cfg, timeout=timeout)
+    raw = run([*base, "--region", region or cfg["region"], "--no-cli-pager", "--output", "json", *args], config=cfg, timeout=timeout, retry_transient=True)
     return json.loads(raw) if json_result and raw.strip() else ({} if json_result else raw)
 
 def identity(cfg):
@@ -1322,8 +1339,19 @@ def provision(p,cfg):
         inv={"config":fingerprint(cfg),**{k:o[k]["value"] for k in spec["outputs"]}}
         p.save("inventory.json",inv); verify_inventory(p,cfg); p.stage("PROVISIONED")
         return inv
-    except Exception:
-        p.stage("PROVISION_RECONCILE_REQUIRED"); raise
+    except Exception as e:
+        p.stage("PROVISION_RECONCILE_REQUIRED")
+        # GIndustries gap #13: a partial apply needed manual diagnosis/reconciliation/
+        # refreshed approval with zero guidance on what to actually do next. Terraform
+        # state already reflects whatever succeeded - a fresh tf-plan only ever plans
+        # the remainder, never re-creates what's already there - say so explicitly
+        # instead of leaving a human to rediscover this themselves. Never auto-resumed:
+        # a fresh, freshly-typed approval is still required, same standing invariant.
+        if isinstance(e,Refusal):
+            raise Refusal(str(e)+" To resume: re-run tf-plan, approve --kind infra, then provision - "
+                          "Terraform state already reflects what succeeded, so only the remaining "
+                          "resources will be planned, never re-created.") from e
+        raise
 
 def append_jsonl(path,obj):
     require(not path.is_symlink(),"Unsafe history symlink.")

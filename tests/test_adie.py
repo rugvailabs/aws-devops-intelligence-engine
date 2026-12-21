@@ -2250,6 +2250,60 @@ class TestADIE(unittest.TestCase):
             adie.tf_run(self.p,CFG,"apply","-json",diagnose_json=True)
         self.assertTrue(run.call_args.kwargs.get("diagnose_json"))
 
+    # --- Bounded failure recovery: narrow transient-error retry --------------------
+    def test_run_retries_transient_aws_error_then_succeeds(self):
+        failure=subprocess.CompletedProcess(args=["aws"],returncode=255,stdout="",stderr="An error occurred (ThrottlingException)")
+        success=subprocess.CompletedProcess(args=["aws"],returncode=0,stdout="ok",stderr="")
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True)), \
+             patch.object(adie.subprocess,"run",side_effect=[failure,success]), \
+             patch.object(adie.time,"sleep") as sleep:
+            result=adie.run(["aws","sts","get-caller-identity"],retry_transient=True)
+        self.assertEqual(result,"ok"); sleep.assert_called_once()
+    def test_run_does_not_retry_non_transient_error(self):
+        failure=subprocess.CompletedProcess(args=["aws"],returncode=255,stdout="",stderr="An error occurred (AccessDenied)")
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True)), \
+             patch.object(adie.subprocess,"run",return_value=failure) as sub, \
+             patch.object(adie.time,"sleep") as sleep:
+            with self.assertRaises(adie.Refusal):
+                adie.run(["aws","sts","get-caller-identity"],retry_transient=True)
+        self.assertEqual(sub.call_count,1); sleep.assert_not_called()
+    def test_run_never_retries_when_not_opted_in(self):
+        # Default behavior unchanged for every other run() caller (git/terraform) -
+        # retry is strictly opt-in, never broadened beyond aws()'s own calls.
+        failure=subprocess.CompletedProcess(args=["terraform"],returncode=1,stdout="",stderr="An error occurred (ThrottlingException)")
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)), \
+             patch.object(adie.subprocess,"run",return_value=failure) as sub:
+            with self.assertRaises(adie.Refusal):
+                adie.run(["terraform","plan"])
+        self.assertEqual(sub.call_count,1)
+    def test_run_gives_up_after_max_retries(self):
+        failure=subprocess.CompletedProcess(args=["aws"],returncode=255,stdout="",stderr="An error occurred (ServiceUnavailable)")
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True)), \
+             patch.object(adie.subprocess,"run",return_value=failure) as sub, \
+             patch.object(adie.time,"sleep"):
+            with self.assertRaises(adie.Refusal):
+                adie.run(["aws","sts","get-caller-identity"],retry_transient=True)
+        self.assertEqual(sub.call_count,adie.AWS_TRANSIENT_MAX_RETRIES+1)
+    def test_aws_opts_into_retry_transient(self):
+        with patch.object(adie,"run",return_value="{}") as run:
+            adie.aws(CFG,"sts","get-caller-identity")
+        self.assertTrue(run.call_args.kwargs.get("retry_transient"))
+
+    # --- Bounded failure recovery: clear resume guidance after a partial apply -----
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"tf_run")
+    def test_provision_partial_apply_failure_includes_resume_guidance(self, tf_run, _):
+        plan=self.planned(); adie.prepare_static(self.p,CFG,False)
+        binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
+        review={"kind":"infra","identity":IDENT,"config":adie.fingerprint(CFG),"architecture":adie.fingerprint(plan),
+                "files":adie.verify_tf_inputs(self.p,CFG),"plan_file_sha256":adie.filehash(binary),"changes":["aws_s3_bucket.site"],
+                "cost":plan["cost"]}
+        self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
+        tf_run.side_effect=[json.dumps(doc),adie.Refusal("terraform apply failed (code 1). Resource(s) that failed: aws_s3_bucket.site.")]
+        with self.assertRaisesRegex(adie.Refusal,"To resume: re-run tf-plan"):
+            adie.provision(self.p,CFG)
+
     # --- GIndustries gap #7: no-admin-rights Terraform self-install ----------------
     def test_bootstrap_terraform_already_present(self):
         with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)):
