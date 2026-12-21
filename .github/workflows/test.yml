@@ -107,10 +107,13 @@ jobs:
       # any NEW finding per module, not on this already-reviewed, already-accepted baseline.
       - run: >
           checkov --quiet --compact -d skills/adie/assets/terraform/static --framework terraform
-          --skip-check CKV_AWS_86,CKV_AWS_310,CKV_AWS_374,CKV_AWS_174,CKV_AWS_68,CKV2_AWS_42,CKV2_AWS_47,CKV2_AWS_32,CKV2_AWS_62,CKV_AWS_144,CKV_AWS_18,CKV2_AWS_61,CKV_AWS_145
+          --skip-check CKV_AWS_86,CKV_AWS_310,CKV_AWS_374,CKV_AWS_174,CKV_AWS_68,CKV2_AWS_47,CKV2_AWS_32,CKV2_AWS_62,CKV_AWS_144,CKV_AWS_18,CKV2_AWS_61,CKV_AWS_145
+      # CKV_AWS_337 (SSM parameters using a KMS CMK): the ecs secrets feature uses SecureString
+      # SSM parameters with the default AWS-managed key, same documented no-KMS-CMK-yet v1 scope
+      # already applied to CKV_AWS_136/CKV_AWS_158 above, not a new decision.
       - run: >
           checkov --quiet --compact -d skills/adie/assets/terraform/ecs --framework terraform
-          --skip-check CKV2_AWS_20,CKV2_AWS_28,CKV_AWS_103,CKV_AWS_136,CKV_AWS_158,CKV_AWS_2,CKV_AWS_260,CKV_AWS_338,CKV_AWS_378,CKV_AWS_65,CKV_AWS_91
+          --skip-check CKV2_AWS_20,CKV2_AWS_28,CKV_AWS_103,CKV_AWS_136,CKV_AWS_158,CKV_AWS_2,CKV_AWS_260,CKV_AWS_338,CKV_AWS_378,CKV_AWS_65,CKV_AWS_91,CKV_AWS_337
       - run: >
           checkov --quiet --compact -d skills/adie/assets/terraform/dynamodb --framework terraform
           --skip-check CKV_AWS_119

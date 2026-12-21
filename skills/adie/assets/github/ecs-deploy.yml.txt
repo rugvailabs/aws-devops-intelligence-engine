@@ -1,0 +1,84 @@
+# REVIEW-ONLY TEMPLATE. Rename to .github/workflows/adie-ecs-@ENV@.yml only after administrator review.
+# Pinned official action releases; review/update SHA and runner compatibility before enabling.
+# Builds/pushes nothing: deploys an already-built, already-scanned, immutable image digest only.
+# Convention: your separate build job tags/pushes to this ECR repo keyed by commit SHA, then passes
+# the resulting sha256 digest here - never a mutable tag. Role must be scoped to no more than:
+# ecr:DescribeImages, ecs:DescribeClusters, ecs:DescribeServices, ecs:DescribeTaskDefinition,
+# ecs:RegisterTaskDefinition, ecs:UpdateService, iam:PassRole (execution/task roles only), sts:GetCallerIdentity.
+# Protect environment and main branch.
+name: ADIE ecs release
+on:
+  workflow_dispatch:
+    inputs:
+      image_digest:
+        description: 'Immutable image digest to deploy, e.g. sha256:<64 hex chars>. Never a mutable tag.'
+        required: true
+        type: string
+  # Enable only after protected branch, tests and environment review:
+  # push:
+  #   branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: adie-@ENV@
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == '@REPO@' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: '@ENV@'
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate image digest input
+        env:
+          IMAGE_DIGEST: '${{ inputs.image_digest }}'
+        run: echo "$IMAGE_DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::image_digest must be an immutable sha256 digest"; exit 1; }
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e
+        with:
+          role-to-assume: '@ROLE@'
+          aws-region: '@REGION@'
+          allowed-account-ids: '@ACCOUNT@'
+      - name: Verify AWS account
+        run: test "$(aws sts get-caller-identity --query Account --output text)" = "@ACCOUNT@"
+      - name: Verify image exists in this project's ECR repository
+        env:
+          IMAGE_DIGEST: '${{ inputs.image_digest }}'
+        run: |
+          aws ecr describe-images --repository-name '@ECRREPO@' --image-ids imageDigest="$IMAGE_DIGEST" --output json | python3 -c 'import json,os,sys; d=json.load(sys.stdin)["imageDetails"][0]; assert d["imageDigest"]==os.environ["IMAGE_DIGEST"] and d["repositoryName"]=="@ECRREPO@"'
+      - name: Verify ECS cluster and service are active
+        run: |
+          test "$(aws ecs describe-clusters --clusters '@CLUSTER@' --query 'clusters[0].status' --output text)" = ACTIVE
+          test "$(aws ecs describe-services --cluster '@CLUSTER@' --services '@SERVICE@' --query 'services[0].status' --output text)" = ACTIVE
+      - name: Register task definition revision with reviewed digest; update service; wait stable
+        env:
+          IMAGE_URI: '@ECRURL@@${{ inputs.image_digest }}'
+          CLUSTER: '@CLUSTER@'
+          SERVICE: '@SERVICE@'
+          TASK_FAMILY: '@TASKFAMILY@'
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          current = json.loads(subprocess.run(["aws","ecs","describe-task-definition","--task-definition",os.environ["TASK_FAMILY"]],check=True,capture_output=True,text=True).stdout)["taskDefinition"]
+          containers = current["containerDefinitions"]
+          assert len(containers) == 1, "Unexpected task definition shape; reconcile manually before retrying."
+          containers[0]["image"] = os.environ["IMAGE_URI"]
+          register = json.loads(subprocess.run(["aws","ecs","register-task-definition","--family",current["family"],
+              "--container-definitions",json.dumps(containers),
+              "--execution-role-arn",current["executionRoleArn"],"--task-role-arn",current["taskRoleArn"],
+              "--network-mode",current["networkMode"],"--requires-compatibilities",*current["requiresCompatibilities"],
+              "--cpu",str(current["cpu"]),"--memory",str(current["memory"])],check=True,capture_output=True,text=True).stdout)
+          new_arn = register["taskDefinition"]["taskDefinitionArn"]
+          subprocess.run(["aws","ecs","update-service","--cluster",os.environ["CLUSTER"],"--service",os.environ["SERVICE"],
+              "--task-definition",new_arn,"--force-new-deployment"],check=True)
+          subprocess.run(["aws","ecs","wait","services-stable","--cluster",os.environ["CLUSTER"],"--services",os.environ["SERVICE"]],check=True)
+          print(new_arn)
+          PY
+      - name: Verify ALB reachable over HTTP after deploy
+        run: |
+          curl --fail --silent --show-error --max-time 30 'http://@ALBDNS@/' -o /dev/null
+          # Add browser/app-specific smoke tests before enabling automatic branch pushes.

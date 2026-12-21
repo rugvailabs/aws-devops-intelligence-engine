@@ -26,6 +26,17 @@ variable "spa" {
   type    = bool
   default = false
 }
+variable "domain_name" {
+  type    = string
+  default = ""
+}
+variable "hosted_zone_id" {
+  type    = string
+  default = ""
+}
+locals {
+  custom_domain = var.domain_name != "" && var.hosted_zone_id != ""
+}
 provider "aws" {
   region              = var.region
   allowed_account_ids = [var.account_id]
@@ -36,6 +47,49 @@ provider "aws" {
       ManagedBy   = "ADIE"
     }
   }
+}
+# ACM certificates for CloudFront must be requested in us-east-1 regardless of the stack region.
+provider "aws" {
+  alias               = "us_east_1"
+  region              = "us-east-1"
+  allowed_account_ids = [var.account_id]
+  default_tags {
+    tags = {
+      ADIEProject = var.project
+      Environment = var.environment
+      ManagedBy   = "ADIE"
+    }
+  }
+}
+resource "aws_acm_certificate" "site" {
+  count             = local.custom_domain ? 1 : 0
+  provider          = aws.us_east_1
+  domain_name       = var.domain_name
+  validation_method = "DNS"
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+resource "aws_route53_record" "cert_validation" {
+  for_each = local.custom_domain ? {
+    for dvo in aws_acm_certificate.site[0].domain_validation_options : dvo.domain_name => {
+      name   = dvo.resource_record_name
+      record = dvo.resource_record_value
+      type   = dvo.resource_record_type
+    }
+  } : {}
+  allow_overwrite = true
+  name            = each.value.name
+  records         = [each.value.record]
+  ttl             = 60
+  type            = each.value.type
+  zone_id         = var.hosted_zone_id
+}
+resource "aws_acm_certificate_validation" "site" {
+  count                   = local.custom_domain ? 1 : 0
+  provider                = aws.us_east_1
+  certificate_arn         = aws_acm_certificate.site[0].arn
+  validation_record_fqdns = [for record in aws_route53_record.cert_validation : record.fqdn]
 }
 resource "aws_s3_bucket" "site" {
   bucket        = var.bucket_name
@@ -82,6 +136,7 @@ resource "aws_cloudfront_distribution" "site" {
   is_ipv6_enabled     = true
   default_root_object = "index.html"
   price_class         = "PriceClass_100"
+  aliases             = local.custom_domain ? [var.domain_name] : []
   origin {
     domain_name              = aws_s3_bucket.site.bucket_regional_domain_name
     origin_id                = "private-s3"
@@ -111,10 +166,24 @@ resource "aws_cloudfront_distribution" "site" {
     }
   }
   viewer_certificate {
-    cloudfront_default_certificate = true
+    cloudfront_default_certificate = !local.custom_domain
+    acm_certificate_arn            = local.custom_domain ? aws_acm_certificate_validation.site[0].certificate_arn : null
+    ssl_support_method              = local.custom_domain ? "sni-only" : null
+    minimum_protocol_version        = local.custom_domain ? "TLSv1.2_2021" : null
   }
   lifecycle {
     prevent_destroy = true
+  }
+}
+resource "aws_route53_record" "site_alias" {
+  count   = local.custom_domain ? 1 : 0
+  zone_id = var.hosted_zone_id
+  name    = var.domain_name
+  type    = "A"
+  alias {
+    name                   = aws_cloudfront_distribution.site.domain_name
+    zone_id                = aws_cloudfront_distribution.site.hosted_zone_id
+    evaluate_target_health = false
   }
 }
 data "aws_iam_policy_document" "site" {

@@ -1,5 +1,6 @@
 """Offline regression tests. No cloud calls are permitted."""
-import argparse, datetime as dt, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, unittest
+import argparse, datetime as dt, importlib.util, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[1]
@@ -107,6 +108,21 @@ class TestADIE(unittest.TestCase):
     def test_unknown_tf_file_refused(self):
         self.planned(); adie.prepare_static(self.p,CFG,False); (self.p.tf/"evil.tf").write_text("unapproved")
         with self.assertRaises(adie.Refusal): adie.verify_tf_inputs(self.p,CFG)
+    def test_prepare_static_domain_vars_default_empty(self):
+        self.planned(); adie.prepare_static(self.p,CFG,False)
+        v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
+        self.assertEqual(v["domain_name"],""); self.assertEqual(v["hosted_zone_id"],"")
+    def test_prepare_static_with_custom_domain(self):
+        self.planned(); adie.prepare_static(self.p,CFG,False,"example.com","Z1234567890ABC")
+        v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
+        self.assertEqual(v["domain_name"],"example.com"); self.assertEqual(v["hosted_zone_id"],"Z1234567890ABC")
+        self.assertIn("main.tf",adie.verify_tf_inputs(self.p,CFG))
+    def test_static_domain_cli_registered(self):
+        pa=adie.parser()
+        ns=pa.parse_args(["prepare-static","--domain-name","example.com","--hosted-zone-id","Z123"])
+        self.assertEqual(ns.domain_name,"example.com"); self.assertEqual(ns.hosted_zone_id,"Z123")
+        ns2=pa.parse_args(["prepare-static"])
+        self.assertEqual(ns2.domain_name,""); self.assertEqual(ns2.hosted_zone_id,"")
     def test_create_allowed(self):
         doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
         self.assertEqual(adie.check_changes(doc),["aws_s3_bucket.site"])
@@ -202,6 +218,7 @@ class TestADIE(unittest.TestCase):
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"verify_inventory")
     def test_workflow_template(self, inv, _1, _2):
+        self.planned()  # pattern-aware template selection now reads plan.json even with verify_inventory mocked
         inv.return_value={"bucket":"adie-123456789012-demo-development","distribution_id":"D1111","domain":"test.cloudfront.net"}
         result=adie.github_template(self.p,CFG,argparse.Namespace(role="arn:aws:iam::123456789012:role/Deploy",artifact="public"))
         wf=Path(result["review_only"]).read_text()
@@ -418,7 +435,60 @@ class TestADIE(unittest.TestCase):
         pa=adie.parser()
         ns=pa.parse_args(["prepare-ecs","--vpc-id","vpc-1","--public-subnet-ids","a,b","--private-subnet-ids","c,d"])
         self.assertEqual(ns.vpc_id,"vpc-1"); self.assertEqual(ns.container_port,8080); self.assertEqual(ns.desired_count,1)
+        self.assertEqual(ns.secrets_file,"")
         self.assertEqual(pa.parse_args(["plan","--pattern","ecs","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"ecs")
+
+    # --- ECS secrets: SSM-backed, scoped IAM, value never echoed anywhere --------------
+    def test_prepare_ecs_no_secrets_matches_today(self):
+        self.planned_ecs()
+        adie.prepare_infra("ecs",self.p,CFG,vpc_id="vpc-1",public_subnet_ids="a",private_subnet_ids="b")
+        v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
+        self.assertEqual(v["secrets"],[]); self.assertEqual(v["secret_values"],{})
+    def test_prepare_ecs_with_secrets_round_trip(self):
+        self.planned_ecs()
+        secrets_json=json.dumps({"DB_PASSWORD":"hunter2","API_KEY":"abc123"})
+        adie.prepare_infra("ecs",self.p,CFG,vpc_id="vpc-1",public_subnet_ids="a",private_subnet_ids="b",
+                            secrets=secrets_json,secret_values=secrets_json)
+        v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
+        self.assertEqual(v["secrets"],["API_KEY","DB_PASSWORD"])
+        self.assertEqual(v["secret_values"],{"DB_PASSWORD":"hunter2","API_KEY":"abc123"})
+    def test_ecs_secret_name_must_be_env_style(self):
+        with self.assertRaisesRegex(adie.Refusal,"Invalid secret name"):
+            adie.ecs_secret_names(json.dumps({"bad name!":"x"}))
+    def test_ecs_secret_value_must_be_nonempty_string(self):
+        with self.assertRaisesRegex(adie.Refusal,"non-empty string value"):
+            adie.ecs_secret_values(json.dumps({"DB_PASSWORD":""}))
+    def test_ecs_secrets_file_rejects_too_many(self):
+        doc={f"S{i}":"v" for i in range(21)}
+        with self.assertRaisesRegex(adie.Refusal,"at most 20"):
+            adie.ecs_secret_names(json.dumps(doc))
+    def test_ecs_secrets_file_rejects_invalid_json(self):
+        with self.assertRaisesRegex(adie.Refusal,"valid JSON"):
+            adie.ecs_secret_values("not json")
+    def test_ecs_secret_value_never_echoed_in_prepare_infra_result(self):
+        self.planned_ecs()
+        secrets_json=json.dumps({"DB_PASSWORD":"supersecretvalue"})
+        result=adie.prepare_infra("ecs",self.p,CFG,vpc_id="vpc-1",public_subnet_ids="a",private_subnet_ids="b",
+                                   secrets=secrets_json,secret_values=secrets_json)
+        self.assertNotIn("supersecretvalue",str(result))
+    def test_ecs_secret_value_never_echoed_on_invalid_name_refusal(self):
+        try: adie.ecs_secret_values(json.dumps({"bad name!":"supersecretvalue"}))
+        except adie.Refusal as e: self.assertNotIn("supersecretvalue",str(e))
+        else: self.fail("expected Refusal")
+    def test_ecs_secrets_cli_flag_registered(self):
+        pa=adie.parser()
+        ns=pa.parse_args(["prepare-ecs","--vpc-id","vpc-1","--public-subnet-ids","a","--private-subnet-ids","b","--secrets-file","secrets.json"])
+        self.assertEqual(ns.secrets_file,"secrets.json")
+    def test_prepare_ecs_cli_secrets_file_never_echoed_in_output(self):
+        secrets_path=self.root/"secrets.json"; secrets_path.write_text(json.dumps({"DB_PASSWORD":"topsecretcliflow"}),encoding="utf-8")
+        self.planned_ecs()
+        captured=io.StringIO()
+        with patch.object(adie,"identity",return_value=IDENT), redirect_stdout(captured):
+            rc=adie.main(["--project",str(self.root),"prepare-ecs","--vpc-id","vpc-1","--public-subnet-ids","a","--private-subnet-ids","b","--secrets-file",str(secrets_path)])
+        self.assertEqual(rc,0)
+        self.assertNotIn("topsecretcliflow",captured.getvalue())
+        v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
+        self.assertEqual(v["secret_values"],{"DB_PASSWORD":"topsecretcliflow"})
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
@@ -509,6 +579,30 @@ class TestADIE(unittest.TestCase):
             inv.return_value={"config":adie.fingerprint(CFG)}
             self.planned_ecs()
             with self.assertRaisesRegex(adie.Refusal,"No prior verified release"): adie.prepare_rollback_ecs(self.p,CFG)
+    @patch.object(adie,"aws")
+    def test_verify_ecs_inventory_rejects_mismatched_task_family(self, aws):
+        # task_family is trusted as-is by deploy_ecs to pick which task-definition family a
+        # new revision is registered under; it must be pinned to the canonical name exactly
+        # like cluster_name/service_name/ecr_repository_name, or a stale/tampered inventory
+        # could silently register and deploy a revision under an unrelated task family.
+        name="adie-123456789012-demo-development"
+        inv={"config":adie.fingerprint(CFG),"cluster_name":name,"service_name":name,"ecr_repository_name":name,
+             "task_family":"someone-elses-family","alb_arn":"arn:aws:elasticloadbalancing:r:123456789012:loadbalancer/app/x/1",
+             "alb_dns_name":"demo.elb.amazonaws.com"}
+        self.p.save("inventory.json",inv)
+        def fake(c,*cmd,**kw):
+            if cmd[:2]==("ecs","describe-clusters"):
+                return {"clusters":[{"clusterArn":f"arn:aws:ecs:r:123456789012:cluster/{name}",
+                                      "tags":[{"key":"ADIEProject","value":CFG["name"]},{"key":"Environment","value":CFG["environment"]}],
+                                      "status":"ACTIVE"}]}
+            if cmd[:2]==("ecs","describe-services"):
+                return {"services":[{"status":"ACTIVE","clusterArn":f"arn:aws:ecs:r:123456789012:cluster/{name}"}]}
+            if cmd[:2]==("elbv2","describe-load-balancers"):
+                return {"LoadBalancers":[{"DNSName":inv["alb_dns_name"],"State":{"Code":"active"},"LoadBalancerArn":inv["alb_arn"]}]}
+            raise AssertionError("unexpected aws call: "+str(cmd))
+        aws.side_effect=fake
+        with self.assertRaisesRegex(adie.Refusal,"Unexpected resource identifiers"):
+            adie.verify_ecs_inventory(self.p,CFG)
 
     # --- DynamoDB pattern (infra-only: no release/deploy/rollback step) ----------------
     def planned_ddb(self):
@@ -724,8 +818,8 @@ class TestADIE(unittest.TestCase):
             adie.price_check(CFG,"s3",volume_type="Standard")
     def test_price_check_other_service_refused(self):
         with patch.object(adie,"identity",return_value=IDENT):
-            with self.assertRaisesRegex(adie.Refusal,"supports --service s3, ecs-fargate or rds"):
-                adie.price_check(CFG,"lambda")
+            with self.assertRaisesRegex(adie.Refusal,"supports --service s3, ecs-fargate, rds, lambda or dynamodb"):
+                adie.price_check(CFG,"eks")
     def test_price_check_unknown_region_refused(self):
         with patch.object(adie,"identity",return_value=IDENT):
             with self.assertRaisesRegex(adie.Refusal,"No verified Pricing API location"):
@@ -767,6 +861,77 @@ class TestADIE(unittest.TestCase):
         with patch.object(adie,"identity",return_value=IDENT):
             with self.assertRaisesRegex(adie.Refusal,"--engine must be one of"):
                 adie.price_check(CFG,"rds",engine="oracle")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_price_check_lambda_duration_x86(self, aws, _):
+        entry=json.dumps({"product":{"attributes":{"group":"AWS-Lambda-Duration","usagetype":"APS3-Lambda-GB-Second"}},
+            "terms":{"OnDemand":{"SKU.TERM":{"priceDimensions":{"SKU.TERM.RATE":{
+            "unit":"Lambda-GB-Second","pricePerUnit":{"USD":"0.0000166667"},"description":"AWS Lambda - Total Compute"}}}}}})
+        aws.return_value={"PriceList":[entry]}
+        result=adie.price_check(CFG,"lambda",resource="duration",architecture="x86_64")
+        self.assertEqual(result["prices"][0]["price_usd"],"0.0000166667")
+        filters=json.loads(aws.call_args.args[aws.call_args.args.index("--filters")+1])
+        self.assertIn({"Type":"TERM_MATCH","Field":"group","Value":"AWS-Lambda-Duration"},filters)
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_price_check_lambda_duration_arm64(self, aws, _):
+        entry=json.dumps({"product":{"attributes":{"group":"AWS-Lambda-Duration-ARM","usagetype":"APS3-Lambda-GB-Second-ARM"}},
+            "terms":{"OnDemand":{"SKU.TERM":{"priceDimensions":{"SKU.TERM.RATE":{
+            "unit":"Lambda-GB-Second","pricePerUnit":{"USD":"0.0000133334"},"description":"AWS Lambda - Total Compute for ARM"}}}}}})
+        aws.return_value={"PriceList":[entry]}
+        result=adie.price_check(CFG,"lambda",resource="duration",architecture="arm64")
+        self.assertEqual(result["prices"][0]["price_usd"],"0.0000133334")
+        filters=json.loads(aws.call_args.args[aws.call_args.args.index("--filters")+1])
+        self.assertIn({"Type":"TERM_MATCH","Field":"group","Value":"AWS-Lambda-Duration-ARM"},filters)
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_price_check_lambda_requests(self, aws, _):
+        entry=json.dumps({"terms":{"OnDemand":{"SKU.TERM":{"priceDimensions":{"SKU.TERM.RATE":{
+            "unit":"Request","pricePerUnit":{"USD":"0.0000002000"},"description":"AWS Lambda - Total Requests"}}}}}})
+        aws.return_value={"PriceList":[entry]}
+        result=adie.price_check(CFG,"lambda",resource="requests",architecture="x86_64")
+        self.assertEqual(result["prices"][0]["price_usd"],"0.0000002000")
+        filters=json.loads(aws.call_args.args[aws.call_args.args.index("--filters")+1])
+        self.assertIn({"Type":"TERM_MATCH","Field":"group","Value":"AWS-Lambda-Requests"},filters)
+    def test_price_check_lambda_invalid_resource_refused(self):
+        with patch.object(adie,"identity",return_value=IDENT):
+            with self.assertRaisesRegex(adie.Refusal,"--resource must be requests or duration"):
+                adie.price_check(CFG,"lambda",resource="memory",architecture="x86_64")
+    def test_price_check_lambda_invalid_architecture_refused(self):
+        with patch.object(adie,"identity",return_value=IDENT):
+            with self.assertRaisesRegex(adie.Refusal,"--architecture must be x86_64 or arm64"):
+                adie.price_check(CFG,"lambda",resource="duration",architecture="mips")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_price_check_dynamodb_on_demand_read(self, aws, _):
+        entry=json.dumps({"product":{"attributes":{"group":"DDB-ReadUnits","operation":"PayPerRequestThroughput"}},
+            "terms":{"OnDemand":{"SKU.TERM":{"priceDimensions":{"SKU.TERM.RATE":{
+            "unit":"ReadRequestUnits","pricePerUnit":{"USD":"0.0000001425"},"description":"$0.1425 per million read request units"}}}}}})
+        aws.return_value={"PriceList":[entry]}
+        result=adie.price_check(CFG,"dynamodb",resource="read",capacity_mode="on-demand")
+        self.assertEqual(result["prices"][0]["price_usd"],"0.0000001425")
+        filters=json.loads(aws.call_args.args[aws.call_args.args.index("--filters")+1])
+        self.assertIn({"Type":"TERM_MATCH","Field":"operation","Value":"PayPerRequestThroughput"},filters)
+        self.assertIn({"Type":"TERM_MATCH","Field":"group","Value":"DDB-ReadUnits"},filters)
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_price_check_dynamodb_provisioned_write(self, aws, _):
+        entry=json.dumps({"product":{"attributes":{"group":"DDB-WriteUnits","operation":"CommittedThroughput"}},
+            "terms":{"OnDemand":{"SKU.TERM":{"priceDimensions":{"SKU.TERM.RATE":{
+            "unit":"WriteCapacityUnit-Hrs","pricePerUnit":{"USD":"0.0007400000"},"description":"$0.00074 per hour for units of write capacity"}}}}}})
+        aws.return_value={"PriceList":[entry]}
+        result=adie.price_check(CFG,"dynamodb",resource="write",capacity_mode="provisioned")
+        self.assertEqual(result["prices"][0]["price_usd"],"0.0007400000")
+        filters=json.loads(aws.call_args.args[aws.call_args.args.index("--filters")+1])
+        self.assertIn({"Type":"TERM_MATCH","Field":"operation","Value":"CommittedThroughput"},filters)
+        self.assertIn({"Type":"TERM_MATCH","Field":"group","Value":"DDB-WriteUnits"},filters)
+    def test_price_check_dynamodb_invalid_capacity_mode_refused(self):
+        with patch.object(adie,"identity",return_value=IDENT):
+            with self.assertRaisesRegex(adie.Refusal,"--capacity-mode must be on-demand or provisioned"):
+                adie.price_check(CFG,"dynamodb",resource="read",capacity_mode="reserved")
+    def test_price_check_cli_registered_lambda_dynamodb_flags(self):
+        ns=adie.parser().parse_args(["price-check"])
+        self.assertEqual(ns.architecture,"x86_64"); self.assertEqual(ns.capacity_mode,"on-demand")
 
     # --- Cross-environment comparison (local records only, no AWS) -----------------
     def test_compare_environments(self):
@@ -1288,6 +1453,50 @@ class TestADIE(unittest.TestCase):
             result=adie.run_lifecycle("backup",self.p,CFG)
             self.assertEqual(aws.call_args[0][:3],(CFG,"rds","create-db-snapshot"))
         self.assertEqual(result["snapshot_id"],"demo-db-snap")
+
+    # --- Restore: creates a brand new instance, never mutates the existing one ----
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    def test_rds_postgres_restore_creates_new_instance(self, verify_inv, _):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="rds-postgres"))
+        self.p.save("plan.json",plan)
+        verify_inv.return_value={"config":adie.fingerprint(CFG),"db_instance_identifier":"demo-db"}
+        review=adie.prepare_lifecycle("restore",self.p,CFG,snapshot_identifier="demo-db-snap",new_instance_identifier="demo-db-restored")["review"]
+        self.assertEqual(review["snapshot_identifier"],"demo-db-snap")
+        self.assertEqual(review["new_instance_identifier"],"demo-db-restored")
+        self.approve_lifecycle("restore",review)
+        with patch.object(adie,"aws") as aws:
+            aws.side_effect=[
+                {"DBInstances":[{"DBInstanceClass":"db.t4g.micro","DBSubnetGroup":{"DBSubnetGroupName":"demo-db"},"VpcSecurityGroups":[{"VpcSecurityGroupId":"sg-123"}]}]},
+                {"DBInstance":{"DBInstanceIdentifier":"demo-db-restored","DBInstanceStatus":"creating"}},
+            ]
+            result=adie.run_lifecycle("restore",self.p,CFG)
+            aws.assert_any_call(CFG,"rds","restore-db-instance-from-db-snapshot","--db-instance-identifier","demo-db-restored",
+                                 "--db-snapshot-identifier","demo-db-snap","--db-instance-class","db.t4g.micro",
+                                 "--db-subnet-group-name","demo-db","--vpc-security-group-ids","sg-123","--no-publicly-accessible")
+        self.assertEqual(result["restored_instance_identifier"],"demo-db-restored")
+        self.assertEqual(result["source_snapshot"],"demo-db-snap")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    def test_rds_postgres_restore_requires_both_params(self, verify_inv, _):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="rds-postgres"))
+        self.p.save("plan.json",plan)
+        with self.assertRaisesRegex(adie.Refusal,"Unexpected or missing parameters"):
+            adie.prepare_lifecycle("restore",self.p,CFG,snapshot_identifier="demo-db-snap")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    def test_rds_postgres_restore_refuses_same_identifier(self, verify_inv, _):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="rds-postgres"))
+        self.p.save("plan.json",plan)
+        verify_inv.return_value={"config":adie.fingerprint(CFG),"db_instance_identifier":"demo-db"}
+        with self.assertRaisesRegex(adie.Refusal,"must differ from the existing instance"):
+            adie.prepare_lifecycle("restore",self.p,CFG,snapshot_identifier="demo-db-snap",new_instance_identifier="demo-db")
+    def test_restore_cli_registered(self):
+        pa=adie.parser()
+        ns=pa.parse_args(["prepare-restore","--snapshot-identifier","demo-db-snap","--new-instance-identifier","demo-db-restored"])
+        self.assertEqual(ns.snapshot_identifier,"demo-db-snap"); self.assertEqual(ns.new_instance_identifier,"demo-db-restored")
+        self.assertEqual(pa.parse_args(["approve","--kind","restore"]).kind,"restore")
+        self.assertEqual(pa.parse_args(["restore"]).cmd,"restore")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"verify_inventory")
     def test_ec2_backup_uses_no_reboot(self, verify_inv, _):
@@ -1359,6 +1568,43 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(ns.desired_count,3)
         self.assertEqual(pa.parse_args(["approve","--kind","scale"]).kind,"scale")
         self.assertEqual(pa.parse_args(["scale"]).cmd,"scale")
+
+    # --- EKS scale: three reviewed numbers at once, never a blank check -----------
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    def test_eks_scale_to_exact_approved_values(self, verify_inv, _):
+        name="adie-123456789012-demo-development"
+        self.planned_eks()
+        verify_inv.return_value={"config":adie.fingerprint(CFG),"cluster_name":name,"node_group_name":name}
+        review=adie.prepare_lifecycle("scale",self.p,CFG,desired_size=4,min_size=2,max_size=6)["review"]
+        self.assertEqual((review["desired_size"],review["min_size"],review["max_size"]),(4,2,6))
+        self.approve_lifecycle("scale",review)
+        with patch.object(adie,"aws") as aws:
+            result=adie.run_lifecycle("scale",self.p,CFG)
+            aws.assert_any_call(CFG,"eks","update-nodegroup-config","--cluster-name",name,"--nodegroup-name",name,
+                                 "--scaling-config","minSize=2,maxSize=6,desiredSize=4")
+        self.assertEqual((result["desired_size"],result["min_size"],result["max_size"]),(4,2,6))
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    def test_eks_scale_rejects_out_of_range(self, verify_inv, _):
+        self.planned_eks()
+        with self.assertRaisesRegex(adie.Refusal,"1<=min<=desired<=max<=20"):
+            adie.prepare_lifecycle("scale",self.p,CFG,desired_size=30,min_size=1,max_size=30)
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    def test_eks_scale_requires_all_three_params(self, verify_inv, _):
+        self.planned_eks()
+        with self.assertRaisesRegex(adie.Refusal,"Unexpected or missing parameters"):
+            adie.prepare_lifecycle("scale",self.p,CFG,desired_size=4)
+    def test_ecs_scale_params_unaffected_by_eks_addition(self):
+        plan=adie.plan_object(CFG,adie.inspect(ROOT/"examples/mern"),args(pattern="ecs"))
+        self.p.save("plan.json",plan)
+        with self.assertRaisesRegex(adie.Refusal,"Unexpected or missing parameters"):
+            adie.prepare_lifecycle("scale",self.p,CFG,desired_size=4,min_size=2,max_size=6)
+    def test_eks_scale_cli_registered(self):
+        pa=adie.parser()
+        ns=pa.parse_args(["prepare-scale","--desired-size","4","--min-size","2","--max-size","6"])
+        self.assertEqual((ns.desired_size,ns.min_size,ns.max_size),(4,2,6))
 
     # --- GitHub PR: workflow creation gated the same as every other mutation ------
     @patch.object(adie,"identity",return_value=IDENT)
@@ -1450,6 +1696,53 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(pa.parse_args(["approve","--kind","github-pr"]).kind,"github-pr")
         self.assertEqual(pa.parse_args(["github-pr"]).cmd,"github-pr")
 
+    # --- GitHub PR: ecs/lambda select their own template and substitute their own keys ---
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"github_check",return_value={"viewer_permission":"WRITE","default_branch":"main"})
+    @patch.object(adie,"verify_inventory")
+    @patch.object(adie,"run")
+    def test_prepare_github_pr_selects_ecs_template_and_substitutes_keys(self, run, verify_inv, github_check, _):
+        plan=adie.plan_object(CFG,adie.inspect(ROOT/"examples/mern"),args(pattern="ecs"))
+        self.p.save("plan.json",plan)
+        verify_inv.return_value={"config":adie.fingerprint(CFG),"cluster_name":"demo-cluster","service_name":"demo-service",
+                                  "task_family":"demo-task","ecr_repository_name":"demo-repo",
+                                  "ecr_repository_url":"123456789012.dkr.ecr.ap-south-1.amazonaws.com/demo-repo","alb_dns_name":"demo-alb.example.com"}
+        def side_effect(a,**kw):
+            if a==["git","status","--porcelain"]: return ""
+            if a==["git","rev-parse","--abbrev-ref","HEAD"]: return "main\n"
+            raise AssertionError(a)
+        run.side_effect=side_effect
+        result=adie.prepare_github_pr(self.p,CFG,argparse.Namespace(role="arn:aws:iam::123456789012:role/x",artifact="dist"))
+        content=Path(result["review"]["workflow_file"]).read_text(encoding="utf-8")
+        self.assertIn("ADIE ecs release",content)
+        self.assertIn("demo-cluster",content); self.assertIn("demo-service",content); self.assertIn("demo-task",content)
+        self.assertIn("demo-repo",content); self.assertIn("demo-alb.example.com",content)
+        self.assertNotIn("@CLUSTER@",content); self.assertNotIn("@SERVICE@",content); self.assertNotIn("@ECRURL@",content)
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"github_check",return_value={"viewer_permission":"WRITE","default_branch":"main"})
+    @patch.object(adie,"verify_inventory")
+    @patch.object(adie,"run")
+    def test_prepare_github_pr_selects_lambda_template_and_substitutes_keys(self, run, verify_inv, github_check, _):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="lambda"))
+        self.p.save("plan.json",plan)
+        verify_inv.return_value={"config":adie.fingerprint(CFG),"function_name":"demo-fn","alias_name":"live",
+                                  "api_endpoint":"https://abc123.execute-api.ap-south-1.amazonaws.com"}
+        def side_effect(a,**kw):
+            if a==["git","status","--porcelain"]: return ""
+            if a==["git","rev-parse","--abbrev-ref","HEAD"]: return "main\n"
+            raise AssertionError(a)
+        run.side_effect=side_effect
+        result=adie.prepare_github_pr(self.p,CFG,argparse.Namespace(role="arn:aws:iam::123456789012:role/x",artifact="dist"))
+        content=Path(result["review"]["workflow_file"]).read_text(encoding="utf-8")
+        self.assertIn("ADIE lambda release",content)
+        self.assertIn("demo-fn",content); self.assertIn("live",content); self.assertIn("abc123.execute-api.ap-south-1.amazonaws.com",content)
+        self.assertNotIn("@FUNCTION@",content); self.assertNotIn("@ALIAS@",content); self.assertNotIn("@APIENDPOINT@",content)
+    def test_github_template_refuses_pattern_without_workflow_template(self):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="dynamodb"))
+        self.p.save("plan.json",plan)
+        with self.assertRaisesRegex(adie.Refusal,"No GitHub Actions workflow template for pattern 'dynamodb'"):
+            adie.github_template(self.p,CFG,argparse.Namespace(role="arn:aws:iam::123456789012:role/x",artifact="dist"))
+
     # --- Diagnose: read-only troubleshooting snapshot, no approval needed ---------
     def test_diagnose_guided_only_without_plan(self):
         self.assertEqual(adie.diagnose(self.p,CFG)["status"],"GUIDED_ONLY")
@@ -1517,6 +1810,16 @@ class TestADIE(unittest.TestCase):
             aws.side_effect=[{"cluster":{"status":"ACTIVE","health":{"issues":[]}}},{"nodegroup":{"status":"ACTIVE","health":{"issues":[]},"scalingConfig":{"desiredSize":2}}}]
             result=adie.diagnose(self.p,CFG)
         self.assertEqual(result["cluster_status"],"ACTIVE"); self.assertEqual(result["scaling_config"],{"desiredSize":2})
+    @patch.object(adie,"verify_inventory")
+    def test_diagnose_eks_at_scaling_ceiling_proposes_scale(self, verify_inv):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="eks"))
+        self.p.save("plan.json",plan); self.p.save("inventory.json",{"config":adie.fingerprint(CFG)})
+        verify_inv.return_value={"cluster_name":"c","node_group_name":"c"}
+        with patch.object(adie,"aws") as aws:
+            aws.side_effect=[{"cluster":{"status":"ACTIVE","health":{"issues":[]}}},
+                              {"nodegroup":{"status":"ACTIVE","health":{"issues":[]},"scalingConfig":{"minSize":1,"maxSize":3,"desiredSize":3}}}]
+            result=adie.diagnose(self.p,CFG)
+        self.assertTrue(any("scaling ceiling" in s for s in result["suggested_next_steps"]))
     def test_diagnose_cli_registered(self):
         self.assertEqual(adie.parser().parse_args(["diagnose"]).cmd,"diagnose")
 
@@ -1628,6 +1931,22 @@ class TestADIE(unittest.TestCase):
     def test_detect_auth_method_unconfigured(self, run):
         run.side_effect=self.configure_get_effect({})
         self.assertEqual(adie.detect_auth_method("p"),"unconfigured")
+    # Priority must match botocore's actual provider-chain order (assume-role > static
+    # keys > credential_process > sso), not detection order, else a profile with leftover
+    # fields from a prior setup (e.g. sso configured on top of un-cleared static keys)
+    # gets guidance for a method AWS CLI will not actually use.
+    @patch.object(adie,"run")
+    def test_detect_auth_method_role_arn_beats_leftover_sso_fields(self, run):
+        run.side_effect=self.configure_get_effect({"role_arn":"arn:aws:iam::123456789012:role/x","sso_session":"my-sso","aws_access_key_id":"AKIAEXAMPLE","credential_process":"/opt/bin/creds"})
+        self.assertEqual(adie.detect_auth_method("p"),"role-assumption")
+    @patch.object(adie,"run")
+    def test_detect_auth_method_static_keys_beat_leftover_sso_and_process(self, run):
+        run.side_effect=self.configure_get_effect({"aws_access_key_id":"AKIAEXAMPLE","sso_session":"my-sso","credential_process":"/opt/bin/creds"})
+        self.assertEqual(adie.detect_auth_method("p"),"static-credentials")
+    @patch.object(adie,"run")
+    def test_detect_auth_method_credential_process_beats_leftover_sso(self, run):
+        run.side_effect=self.configure_get_effect({"credential_process":"/opt/bin/creds","sso_session":"my-sso"})
+        self.assertEqual(adie.detect_auth_method("p"),"credential-process")
 
     # --- check-credentials with SSO: no access-key/secret-key expected, right guidance ---
     @patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True))

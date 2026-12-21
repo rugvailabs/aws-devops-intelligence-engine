@@ -41,6 +41,17 @@ variable "desired_count" {
   type    = number
   default = 1
 }
+variable "secrets" {
+  # Names of app secrets to expose to the container; each becomes one SecureString
+  # SSM parameter. Values live only in var.secret_values, never here.
+  type    = list(string)
+  default = []
+}
+variable "secret_values" {
+  type      = map(string)
+  default   = {}
+  sensitive = true
+}
 
 locals {
   name     = var.resource_name
@@ -94,6 +105,30 @@ resource "aws_iam_role" "execution" {
 resource "aws_iam_role_policy_attachment" "execution" {
   role       = aws_iam_role.execution.name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+resource "aws_ssm_parameter" "secrets" {
+  for_each = toset(var.secrets)
+  name     = "/${local.name}/secrets/${each.value}"
+  type     = "SecureString"
+  value    = var.secret_values[each.value]
+}
+
+resource "aws_iam_role_policy" "execution_secrets" {
+  # ssm:GetParameters (plural, not GetParameter) is what the ECS agent is authorized
+  # against when resolving container secrets at task start; default AWS-managed SSM
+  # KMS key needs no extra kms:Decrypt grant here.
+  count = length(var.secrets) > 0 ? 1 : 0
+  name  = "${local.name}-secrets"
+  role  = aws_iam_role.execution.name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "ssm:GetParameters"
+      Resource = [for s in aws_ssm_parameter.secrets : s.arn]
+    }]
+  })
 }
 
 resource "aws_iam_role" "task" {
@@ -218,7 +253,7 @@ resource "aws_ecs_task_definition" "app" {
   memory                   = "512"
   execution_role_arn       = aws_iam_role.execution.arn
   task_role_arn            = aws_iam_role.task.arn
-  container_definitions = jsonencode([{
+  container_definitions = jsonencode([merge({
     name      = local.name
     image     = "${aws_ecr_repository.app.repository_url}:bootstrap"
     essential = true
@@ -234,7 +269,8 @@ resource "aws_ecs_task_definition" "app" {
         "awslogs-stream-prefix" = "ecs"
       }
     }
-  }])
+    # merge() keeps zero-secrets output byte-identical to the pre-secrets template.
+  }, length(var.secrets) > 0 ? { secrets = [for k, v in aws_ssm_parameter.secrets : { name = k, valueFrom = v.arn }] } : {})])
   lifecycle {
     # deploy() registers new revisions directly via the ECS API (immutable ECR digest per
     # release, same as the static pattern's immutable S3 object versions); Terraform owns

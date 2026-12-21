@@ -19,7 +19,7 @@ import tempfile
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc1"
+VERSION = "2.0.0-rc2"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -28,6 +28,7 @@ REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ACCOUNT = re.compile(r"^\d{12}$")
 PROFILE = re.compile(r"^[A-Za-z0-9_.@+=-]{1,128}$")
 BUCKET = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
+RDS_IDENTIFIER = re.compile(r"^[a-zA-Z][a-zA-Z0-9-]{0,62}$")
 PROTECTED = re.compile(rb"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bsk_live_[A-Za-z0-9]+")
 
 class Refusal(Exception): pass
@@ -93,6 +94,23 @@ def iam_policy_json(value):
                 "Policy must not grant a wildcard Action or Resource; scope it to exact ARNs/actions and review again.")
     return json.dumps(doc,sort_keys=True)
 
+SECRET_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+def _parse_secrets_file(value):
+    # Shared by the two ecs opt_vars below; never returned/logged as a whole - callers
+    # extract only names or only values, per the never-echo-a-secret-value requirement.
+    if not value: return {}
+    try: doc=json.loads(value)
+    except ValueError: raise Refusal("--secrets-file does not contain valid JSON.")
+    require(isinstance(doc,dict) and bool(doc) and len(doc)<=20,"--secrets-file must be a non-empty JSON object of at most 20 NAME:value secrets.")
+    for k,v in doc.items():
+        require(bool(SECRET_NAME.fullmatch(k)),f"Invalid secret name: {k}. Use 1-64 chars of letters/digits/underscore, starting with a letter or underscore.")
+        require(isinstance(v,str) and 1<=len(v)<=4096,f"Secret {k!r} must have a non-empty string value under 4096 characters.")
+    return doc
+
+def ecs_secret_names(value): return sorted(_parse_secrets_file(value))
+def ecs_secret_values(value): return _parse_secrets_file(value)
+
 def pg_identifier(value):
     v=str(value)
     require(bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,62}",v)),"Invalid PostgreSQL identifier: start with a letter, then letters/digits/underscores, max 63 chars.")
@@ -105,23 +123,25 @@ def pg_identifier(value):
 PATTERNS = {
     "static": {
         "template": ASSETS / "terraform/static/main.tf",
-        "types": {"aws_s3_bucket", "aws_s3_bucket_public_access_block", "aws_s3_bucket_ownership_controls", "aws_s3_bucket_versioning", "aws_s3_bucket_server_side_encryption_configuration", "aws_cloudfront_origin_access_control", "aws_cloudfront_distribution", "aws_s3_bucket_policy"},
+        "types": {"aws_s3_bucket", "aws_s3_bucket_public_access_block", "aws_s3_bucket_ownership_controls", "aws_s3_bucket_versioning", "aws_s3_bucket_server_side_encryption_configuration", "aws_cloudfront_origin_access_control", "aws_cloudfront_distribution", "aws_s3_bucket_policy", "aws_acm_certificate", "aws_acm_certificate_validation", "aws_route53_record"},
         "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
         "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
         "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "bucket_name": name},
-        "opt_vars": {"spa": (bool, bool, False)},
+        "opt_vars": {"spa": (bool, bool, False), "domain_name": (str, str, ""), "hosted_zone_id": (str, str, "")},
         "outputs": ("bucket", "distribution_id", "domain"),
     },
     "ecs": {
         "template": ASSETS / "terraform/ecs/main.tf",
         "types": {"aws_ecr_repository", "aws_cloudwatch_log_group", "aws_iam_role", "aws_iam_role_policy_attachment",
                   "aws_ecs_cluster", "aws_security_group", "aws_vpc_security_group_ingress_rule", "aws_vpc_security_group_egress_rule",
-                  "aws_lb", "aws_lb_target_group", "aws_lb_listener", "aws_ecs_task_definition", "aws_ecs_service"},
+                  "aws_lb", "aws_lb_target_group", "aws_lb_listener", "aws_ecs_task_definition", "aws_ecs_service",
+                  "aws_ssm_parameter", "aws_iam_role_policy"},
         "files": {"main.tf", "backend.tf", "values.auto.tfvars.json", ".terraform.lock.hcl"},
         "resource_name": lambda cfg: f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}",
         "fixed_vars": lambda cfg, name: {"account_id": cfg["account_id"], "region": cfg["region"], "project": cfg["name"], "environment": cfg["environment"], "resource_name": name},
         "required_vars": {"vpc_id": (str, str), "public_subnet_ids": (csv_list, list), "private_subnet_ids": (csv_list, list)},
-        "opt_vars": {"container_port": (int, int, 8080), "desired_count": (int, int, 1)},
+        "opt_vars": {"container_port": (int, int, 8080), "desired_count": (int, int, 1),
+                     "secrets": (ecs_secret_names, list, ""), "secret_values": (ecs_secret_values, dict, "")},
         "outputs": ("ecr_repository_url", "ecr_repository_name", "cluster_name", "service_name", "alb_dns_name", "alb_arn", "target_group_arn", "log_group_name", "task_family", "execution_role_arn", "task_role_arn", "task_security_group_id"),
     },
     "dynamodb": {
@@ -570,8 +590,8 @@ def prepare_infra(pattern,p,cfg,**opts):
     p.stage(f"{pattern.upper()}_PREPARED",resource_name=name,pattern=pattern)
     return {"terraform_directory":str(p.tf),"bucket":name,"resource_name":name,"state":"remote" if cfg.get("state_bucket") else "local sandbox only"}
 
-def prepare_static(p,cfg,spa):
-    return prepare_infra("static",p,cfg,spa=spa)
+def prepare_static(p,cfg,spa,domain_name="",hosted_zone_id=""):
+    return prepare_infra("static",p,cfg,spa=spa,domain_name=domain_name,hosted_zone_id=hosted_zone_id)
 
 def verify_infra_inputs(pattern,p,cfg):
     spec=pattern_spec(pattern)
@@ -712,6 +732,12 @@ def scale_ecs(p,cfg,inv,desired_count):
     aws(cfg,"ecs","update-service","--cluster",inv["cluster_name"],"--service",inv["service_name"],"--desired-count",str(desired_count))
     return {"scaled":inv["service_name"],"desired_count":desired_count}
 
+def scale_eks(p,cfg,inv,desired_size,min_size,max_size):
+    # same reviewed-exact-numbers approach as scale_ecs, but eks needs all three bounds at once.
+    aws(cfg,"eks","update-nodegroup-config","--cluster-name",inv["cluster_name"],"--nodegroup-name",inv["node_group_name"],
+        "--scaling-config",f"minSize={min_size},maxSize={max_size},desiredSize={desired_size}")
+    return {"scaled":inv["node_group_name"],"desired_size":desired_size,"min_size":min_size,"max_size":max_size}
+
 def stop_rds_postgres(p,cfg,inv):
     aws(cfg,"rds","stop-db-instance","--db-instance-identifier",inv["db_instance_identifier"])
     return {"stopping":inv["db_instance_identifier"],
@@ -725,6 +751,20 @@ def backup_rds_postgres(p,cfg,inv):
     snap=f"{inv['db_instance_identifier']}-{now().strftime('%Y%m%dt%H%M%Sz')}"
     result=aws(cfg,"rds","create-db-snapshot","--db-instance-identifier",inv["db_instance_identifier"],"--db-snapshot-identifier",snap).get("DBSnapshot",{})
     return {"snapshot_id":result.get("DBSnapshotIdentifier",snap),"status":result.get("Status")}
+
+def restore_rds_postgres(p,cfg,inv,snapshot_identifier,new_instance_identifier):
+    # A snapshot restore never mutates the existing instance - AWS always creates a brand new
+    # DB instance under new_instance_identifier; the original instance is left untouched.
+    source=(aws(cfg,"rds","describe-db-instances","--db-instance-identifier",inv["db_instance_identifier"]).get("DBInstances") or [{}])[0]
+    instance_class=source.get("DBInstanceClass"); subnet_group=source.get("DBSubnetGroup",{}).get("DBSubnetGroupName")
+    sg_ids=[g["VpcSecurityGroupId"] for g in source.get("VpcSecurityGroups",[])]
+    require(instance_class and subnet_group and sg_ids,"Could not read source instance network/class configuration.")
+    result=aws(cfg,"rds","restore-db-instance-from-db-snapshot","--db-instance-identifier",new_instance_identifier,
+               "--db-snapshot-identifier",snapshot_identifier,"--db-instance-class",instance_class,
+               "--db-subnet-group-name",subnet_group,"--vpc-security-group-ids",*sg_ids,"--no-publicly-accessible").get("DBInstance",{})
+    return {"restored_instance_identifier":result.get("DBInstanceIdentifier",new_instance_identifier),"status":result.get("DBInstanceStatus"),
+            "source_snapshot":snapshot_identifier,
+            "warning":"Created a NEW DB instance; the original instance is untouched. Point application config at the new endpoint before decommissioning the old instance."}
 
 def stop_ec2(p,cfg,inv):
     aws(cfg,"ec2","stop-instances","--instance-ids",inv["instance_id"])
@@ -753,44 +793,65 @@ def backup_lightsail(p,cfg,inv):
     aws(cfg,"lightsail","create-instance-snapshot","--instance-name",inv["instance_name"],"--instance-snapshot-name",snap)
     return {"snapshot_name":snap}
 
-# Only these four patterns have a well-defined, reversible stop/start (and where applicable
-# backup/scale) lifecycle at v1. Lambda/DynamoDB/static/Amplify/GitHub-OIDC/MongoDB Atlas/
-# Bedrock-access/EKS have no equivalent "pause the running resource" operation worth
-# automating yet; destroy stays guided-only everywhere per the project's existing
-# no-automatic-destroy invariant - deliberately not revisited by the scale/PR additions below.
+# Only these patterns have a well-defined, reversible stop/start/scale (and where applicable
+# backup/restore) lifecycle at v1. Lambda/DynamoDB/static/Amplify/GitHub-OIDC/MongoDB Atlas/
+# Bedrock-access have no equivalent "pause the running resource" operation worth automating yet;
+# destroy stays guided-only everywhere per the project's existing no-automatic-destroy invariant -
+# deliberately not revisited by the scale/PR additions below. restore does not fit "mutate the
+# tracked resource" like stop/start/scale/backup do - it always creates a brand new DB instance -
+# but it still belongs in this registry: prepare_lifecycle's identity/inventory/approval binding
+# is exactly what a human needs to review before it runs, and inventing a parallel approval path
+# for one action would duplicate checked_review for no reason.
 LIFECYCLE_ADAPTERS = {
     "ecs": {"stop": stop_ecs, "start": start_ecs, "scale": scale_ecs},
-    "rds-postgres": {"stop": stop_rds_postgres, "start": start_rds_postgres, "backup": backup_rds_postgres},
+    "rds-postgres": {"stop": stop_rds_postgres, "start": start_rds_postgres, "backup": backup_rds_postgres, "restore": restore_rds_postgres},
     "ec2": {"stop": stop_ec2, "start": start_ec2, "backup": backup_ec2},
     "lightsail": {"stop": stop_lightsail, "start": start_lightsail, "backup": backup_lightsail},
+    "eks": {"scale": scale_eks},
 }
 # Extra reviewed parameters each action's prepare step accepts, bound into the signed/approved
-# record itself (not re-suppliable at execute time) so a human approves the exact value, not a
-# blank check - e.g. "scale" always approves one specific desired_count, never "scaling" in general.
-LIFECYCLE_EXTRA_PARAMS = {"scale": {"desired_count"}}
+# record itself (not re-suppliable at execute time) so a human approves specific numbers, never
+# "scaling" in general. Keyed by action then pattern, since different patterns need different
+# numbers for the same action name (ecs scales one count, eks scales three; restore is rds-postgres only).
+LIFECYCLE_EXTRA_PARAMS = {
+    "scale": {"ecs": {"desired_count"}, "eks": {"desired_size","min_size","max_size"}},
+    "restore": {"rds-postgres": {"snapshot_identifier", "new_instance_identifier"}},
+}
+
+def lifecycle_extra_params(action,pattern):
+    return LIFECYCLE_EXTRA_PARAMS.get(action,{}).get(pattern,set())
 
 def prepare_lifecycle(action,p,cfg,**extra):
     plan=assert_plan(p,cfg); pattern=current_pattern(p)
     require(pattern in LIFECYCLE_ADAPTERS and action in LIFECYCLE_ADAPTERS[pattern],
             f"No {action} lifecycle action implemented for pattern {pattern!r}.")
-    require(set(extra)==LIFECYCLE_EXTRA_PARAMS.get(action,set()),f"Unexpected or missing parameters for {action}.")
-    if action=="scale":
+    require(set(extra)==lifecycle_extra_params(action,pattern),f"Unexpected or missing parameters for {action}.")
+    if action=="scale" and pattern=="ecs":
         n=extra["desired_count"]
         require(isinstance(n,int) and 0<=n<=50,"Scale target must be a whole number from 0 to 50; for a larger change, plan infrastructure capacity with your administrator first.")
+    elif action=="scale" and pattern=="eks":
+        d,mn,mx=extra["desired_size"],extra["min_size"],extra["max_size"]
+        require(all(isinstance(x,int) for x in (d,mn,mx)),"Node counts must be whole numbers.")
+        require(1<=mn<=d<=mx<=20,"Node counts must satisfy 1<=min<=desired<=max<=20; for a larger cluster, plan capacity with your administrator first.")
+    elif action=="restore":
+        for k in ("snapshot_identifier","new_instance_identifier"):
+            require(bool(RDS_IDENTIFIER.fullmatch(extra[k])),f"Invalid RDS identifier for {k}: start with a letter, then letters/digits/hyphens, max 63 chars.")
     ident=identity(cfg); inv=verify_inventory(p,cfg)
+    if action=="restore":
+        require(extra["new_instance_identifier"]!=inv["db_instance_identifier"],"New instance identifier must differ from the existing instance; a restore always creates a separate DB instance.")
     record={"kind":action,"identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),
             "inventory":fingerprint(inv),"pattern":pattern,"cost":plan["cost"],"created":now().isoformat(),**extra}
     p.save(action+"-review.json",record); p.stage(action.upper()+"_REVIEW_READY")
     return {"review":record,"fingerprint":fingerprint(record)}
 
-LIFECYCLE_PROGRESS_STAGE = {"stop": "STOPPING", "start": "STARTING", "backup": "BACKING_UP", "scale": "SCALING"}
-LIFECYCLE_DONE_STAGE = {"stop": "STOPPED", "start": "STARTED", "backup": "BACKED_UP", "scale": "SCALED"}
+LIFECYCLE_PROGRESS_STAGE = {"stop": "STOPPING", "start": "STARTING", "backup": "BACKING_UP", "scale": "SCALING", "restore": "RESTORING"}
+LIFECYCLE_DONE_STAGE = {"stop": "STOPPED", "start": "STARTED", "backup": "BACKED_UP", "scale": "SCALED", "restore": "RESTORED"}
 
 def run_lifecycle(action,p,cfg):
     r=checked_review(p,cfg,action); inv=verify_inventory(p,cfg)
     require(r["inventory"]==fingerprint(inv),"Inventory changed.")
     pattern=r["pattern"]; require(pattern==current_pattern(p),"Plan pattern changed.")
-    extra={k:r[k] for k in LIFECYCLE_EXTRA_PARAMS.get(action,set())}
+    extra={k:r[k] for k in lifecycle_extra_params(action,pattern)}
     consume(p,action); p.stage(LIFECYCLE_PROGRESS_STAGE[action])
     try:
         result=LIFECYCLE_ADAPTERS[pattern][action](p,cfg,inv,**extra)
@@ -886,7 +947,7 @@ def rollback_static(p,cfg):
 def verify_ecs_inventory(p,cfg):
     inv=p.get("inventory.json"); require(inv["config"]==fingerprint(cfg),"Inventory config mismatch.")
     name=f"adie-{cfg['account_id']}-{cfg['name']}-{cfg['environment']}"
-    require(inv["cluster_name"]==name and inv["service_name"]==name and inv["ecr_repository_name"]==name,"Unexpected resource identifiers.")
+    require(inv["cluster_name"]==name and inv["service_name"]==name and inv["ecr_repository_name"]==name and inv["task_family"]==name,"Unexpected resource identifiers.")
     cluster=(aws(cfg,"ecs","describe-clusters","--clusters",name,"--include","TAGS").get("clusters") or [{}])[0]
     require(cluster.get("clusterArn","").endswith(f":cluster/{name}") and f":{cfg['account_id']}:" in cluster.get("clusterArn",""),"Cluster account mismatch.")
     tags={t["key"]:t["value"] for t in cluster.get("tags",[])}
@@ -1200,10 +1261,15 @@ def detect_auth_method(profile):
     # check_credentials can apply the right check and the right guidance for each: a
     # missing access key is expected and fine for SSO/role/credential-process profiles,
     # not a sign of a broken setup the way it would be for static-credentials ones.
-    if _configure_get(profile,"sso_session") or _configure_get(profile,"sso_start_url"): return "sso"
-    if _configure_get(profile,"credential_process"): return "credential-process"
+    # Order matches botocore's actual provider-chain precedence (assume-role, then
+    # static keys, then credential_process, then SSO last) - not an arbitrary pick -
+    # so a profile with leftover fields from an earlier setup (e.g. `aws configure sso`
+    # run on top of old static keys that were never cleared) is classified by which
+    # method AWS CLI will actually use, not the one most recently configured.
     if _configure_get(profile,"role_arn"): return "role-assumption"
     if _configure_get(profile,"aws_access_key_id"): return "static-credentials"
+    if _configure_get(profile,"credential_process"): return "credential-process"
+    if _configure_get(profile,"sso_session") or _configure_get(profile,"sso_start_url"): return "sso"
     return "unconfigured"
 
 AUTH_METHOD_GUIDANCE = {
@@ -1405,6 +1471,9 @@ def _propose_eks(r):
     if r.get("cluster_health_issues"): steps.append(f"Cluster reports health issues: {r['cluster_health_issues']} - review each issue code before any change.")
     if r.get("nodegroup_status")!="ACTIVE": steps.append(f"Node group status is {r.get('nodegroup_status')!r}, not ACTIVE - check its update/scaling configuration.")
     if r.get("nodegroup_health_issues"): steps.append(f"Node group reports health issues: {r['nodegroup_health_issues']} - review each issue code before any change.")
+    sc=r.get("scaling_config") or {}
+    if not steps and isinstance(sc.get("maxSize"),int) and sc.get("desiredSize")==sc.get("maxSize"):
+        steps.append(f"Node group is healthy but running at its scaling ceiling (desired {sc.get('desiredSize')} = max {sc.get('maxSize')}) - if workloads need more headroom, run `prepare-scale --desired-size <n> --min-size <n> --max-size <n>`, `approve --kind scale`, then `scale`.")
     return steps
 # Analysis only - every function here reasons over data diagnose() already fetched, and
 # only ever returns suggested next steps as text. None of them call aws() or mutate
@@ -1465,10 +1534,8 @@ def _pricing_entries(raw,unit):
 
 def price_check(cfg,service,**opts):
     identity(cfg)
-    require(service in ("s3","ecs-fargate","rds"),
-            "V1 live price lookup supports --service s3, ecs-fargate or rds. AWS Lambda and DynamoDB on-demand "
-            "pricing use filter attribute/value combinations this code could not verify against a confirmed real "
-            "example (unlike these three) - use https://calculator.aws/ for them rather than risk a wrong number.")
+    require(service in ("s3","ecs-fargate","rds","lambda","dynamodb"),
+            "V1 live price lookup supports --service s3, ecs-fargate, rds, lambda or dynamodb.")
     location=PRICING_LOCATIONS.get(cfg["region"])
     require(location,"No verified Pricing API location name for this region; use https://calculator.aws/ instead.")
     if service=="s3":
@@ -1492,6 +1559,37 @@ def price_check(cfg,service,**opts):
         found=[e for e in _pricing_entries(raw,unit) if "arm" not in e["description"].lower() and "graviton" not in e["description"].lower()]
         require(bool(found),"No matching ECS Fargate price found for this region/resource; use https://calculator.aws/ instead.")
         return {"service":"AmazonECS","resource":resource,"region":cfg["region"],"location":location,"prices":found,"warning":PRICE_WARNING}
+    if service=="lambda":
+        resource=opts.get("resource","duration"); architecture=opts.get("architecture","x86_64")
+        require(resource in ("requests","duration"),"--resource must be requests or duration.")
+        require(architecture in ("x86_64","arm64"),"--architecture must be x86_64 or arm64.")
+        arm="-ARM" if architecture=="arm64" else ""
+        group=("AWS-Lambda-Duration" if resource=="duration" else "AWS-Lambda-Requests")+arm
+        unit="Lambda-GB-Second" if resource=="duration" else ("Requests" if architecture=="arm64" else "Request")
+        filters=[{"Type":"TERM_MATCH","Field":"servicecode","Value":"AWSLambda"},
+                  {"Type":"TERM_MATCH","Field":"location","Value":location},
+                  {"Type":"TERM_MATCH","Field":"group","Value":group}]
+        raw=aws(cfg,"pricing","get-products","--service-code","AWSLambda","--filters",json.dumps(filters),"--format-version","aws_v1","--max-results","20",region="us-east-1",timeout=60)
+        found=_pricing_entries(raw,unit)
+        require(bool(found),"No matching Lambda price found for this region/resource/architecture; use https://calculator.aws/ instead.")
+        return {"service":"AWSLambda","resource":resource,"architecture":architecture,"region":cfg["region"],"location":location,"prices":found,"warning":PRICE_WARNING}
+    if service=="dynamodb":
+        resource=opts.get("resource","read"); capacity_mode=opts.get("capacity_mode","on-demand")
+        require(resource in ("read","write"),"--resource must be read or write.")
+        require(capacity_mode in ("on-demand","provisioned"),"--capacity-mode must be on-demand or provisioned.")
+        group="DDB-ReadUnits" if resource=="read" else "DDB-WriteUnits"
+        if capacity_mode=="on-demand":
+            operation="PayPerRequestThroughput"; unit="ReadRequestUnits" if resource=="read" else "WriteRequestUnits"
+        else:
+            operation="CommittedThroughput"; unit="ReadCapacityUnit-Hrs" if resource=="read" else "WriteCapacityUnit-Hrs"
+        filters=[{"Type":"TERM_MATCH","Field":"servicecode","Value":"AmazonDynamoDB"},
+                  {"Type":"TERM_MATCH","Field":"location","Value":location},
+                  {"Type":"TERM_MATCH","Field":"group","Value":group},
+                  {"Type":"TERM_MATCH","Field":"operation","Value":operation}]
+        raw=aws(cfg,"pricing","get-products","--service-code","AmazonDynamoDB","--filters",json.dumps(filters),"--format-version","aws_v1","--max-results","20",region="us-east-1",timeout=60)
+        found=_pricing_entries(raw,unit)
+        require(bool(found),"No matching DynamoDB price found for this region/resource/capacity-mode; use https://calculator.aws/ instead.")
+        return {"service":"AmazonDynamoDB","resource":resource,"capacity_mode":capacity_mode,"region":cfg["region"],"location":location,"prices":found,"warning":PRICE_WARNING}
     instance_class=opts.get("instance_class","db.t4g.micro"); engine=opts.get("engine","postgres")
     engine_name=RDS_ENGINE_NAMES.get(engine)
     require(engine_name,"--engine must be one of: "+", ".join(RDS_ENGINE_NAMES))
@@ -1539,15 +1637,38 @@ def github_check(p,c):
     branch=(repo.get("defaultBranchRef") or {}).get("name")
     return {"repository":repo["nameWithOwner"],"visibility":repo.get("visibility"),"default_branch":branch,"viewer_permission":repo.get("viewerPermission"),"origin_matches":True,"warning":"Read only; environment, branch protection and OIDC still require admin review."}
 
+# Only patterns with a reviewed GitHub Actions deploy template live here. A pattern absent from
+# this registry stays guided-only for CI/CD (same refusal style as every other per-pattern
+# registry in this file) rather than fabricating a workflow nobody has modeled. "uses_artifact_path"
+# is False only for ecs: its workflow takes an already-built image digest as a workflow_dispatch
+# input (convention: tag/push keyed by commit SHA in a separate build job) instead of a local
+# build-output directory, so --artifact is accepted for CLI uniformity but unused for ecs.
+GITHUB_WORKFLOW_TEMPLATES = {
+    "static": {"asset":"github/static-deploy.yml.txt","uses_artifact_path":True,
+               "keys":{"@BUCKET@":"bucket","@DIST@":"distribution_id","@DOMAIN@":"domain"}},
+    "ecs": {"asset":"github/ecs-deploy.yml.txt","uses_artifact_path":False,
+            "keys":{"@CLUSTER@":"cluster_name","@SERVICE@":"service_name","@TASKFAMILY@":"task_family",
+                    "@ECRREPO@":"ecr_repository_name","@ECRURL@":"ecr_repository_url","@ALBDNS@":"alb_dns_name"}},
+    "lambda": {"asset":"github/lambda-deploy.yml.txt","uses_artifact_path":True,
+               "keys":{"@FUNCTION@":"function_name","@ALIAS@":"alias_name","@APIENDPOINT@":"api_endpoint"}},
+}
+
 def github_template(p,c,a):
+    pattern=current_pattern(p)
+    require(pattern in GITHUB_WORKFLOW_TEMPLATES,f"No GitHub Actions workflow template for pattern {pattern!r} yet; guided-only, see 06-github.md.")
+    spec=GITHUB_WORKFLOW_TEMPLATES[pattern]
     gh=github_check(p,c)
     require(gh["default_branch"]=="main","V1 workflow assumes main; reviewed adaptation needed for other release branches.")
     inv=verify_inventory(p,c); identity(c)
     require(re.fullmatch(r"arn:aws:iam::"+c["account_id"]+r":role/[A-Za-z0-9_+=,.@/-]{1,128}",a.role),"Role must belong to configured account.")
-    require(re.fullmatch(r"[A-Za-z0-9_./-]+",a.artifact) and ".." not in Path(a.artifact).parts and not a.artifact.startswith(("/", ".")),"Unsafe output directory.")
-    wf=(ASSETS/"github/static-deploy.yml.txt").read_text(encoding="utf-8")
-    for key,value in {"@ROLE@":a.role,"@REGION@":c["region"],"@ACCOUNT@":c["account_id"],"@BUCKET@":inv["bucket"],"@DIST@":inv["distribution_id"],"@DOMAIN@":inv["domain"],"@ENV@":c["environment"],"@ARTIFACT@":a.artifact,"@REPO@":c["repository"]}.items(): wf=wf.replace(key,value)
-    dst=p.p("github-static-review.yml.txt"); dst.write_text(wf,encoding="utf-8")
+    if spec["uses_artifact_path"]:
+        require(re.fullmatch(r"[A-Za-z0-9_./-]+",a.artifact) and ".." not in Path(a.artifact).parts and not a.artifact.startswith(("/", ".")),"Unsafe output directory.")
+    wf=(ASSETS/spec["asset"]).read_text(encoding="utf-8")
+    subs={"@ROLE@":a.role,"@REGION@":c["region"],"@ACCOUNT@":c["account_id"],"@ENV@":c["environment"],"@REPO@":c["repository"]}
+    if spec["uses_artifact_path"]: subs["@ARTIFACT@"]=a.artifact
+    for key,invkey in spec["keys"].items(): subs[key]=inv[invkey]
+    for key,value in subs.items(): wf=wf.replace(key,value)
+    dst=p.p(f"github-{pattern}-review.yml.txt"); dst.write_text(wf,encoding="utf-8")
     return {"review_only":str(dst),"note":"No GitHub settings modified. Administrator must independently configure OIDC role trust and protected environment, review pinned actions, artifact provenance and browser validation. See 06-github.md."}
 
 def prepare_github_pr(p,cfg,a):
@@ -1568,14 +1689,14 @@ def prepare_github_pr(p,cfg,a):
     branch=f"adie/{cfg['name']}-{cfg['environment']}-deploy-workflow"
     ident=identity(cfg)
     record={"kind":"github-pr","identity":ident,"config":fingerprint(cfg),"architecture":fingerprint(plan),
-            "branch":branch,"base_branch":base,"workflow_content_hash":digest(content.encode()),"created":now().isoformat()}
+            "branch":branch,"base_branch":base,"workflow_file":result["review_only"],"workflow_content_hash":digest(content.encode()),"created":now().isoformat()}
     p.save("github-pr-review.json",record); p.stage("GITHUB_PR_REVIEW_READY")
     return {"review":record,"fingerprint":fingerprint(record),"file":result["review_only"],
             "warning":"Review the rendered workflow file before approving. This creates a new branch, commits only that one file, pushes it, and opens a pull request for human review - it never pushes to or merges into the base branch, and the local checkout returns to it afterward."}
 
 def github_pr(p,cfg):
     r=checked_review(p,cfg,"github-pr")
-    path=p.p("github-static-review.yml.txt")
+    path=Path(r["workflow_file"])
     require(path.is_file(),"Reviewed workflow file is missing; prepare again.")
     content=path.read_text(encoding="utf-8")
     require(digest(content.encode())==r["workflow_content_hash"],"Reviewed workflow content changed; prepare and approve again.")
@@ -1617,15 +1738,17 @@ def iam_template(p,c):
 
 def parser():
     pa=argparse.ArgumentParser(description=__doc__); pa.add_argument("--project",default="."); pa.add_argument("--version",action="version",version=VERSION); sub=pa.add_subparsers(dest="cmd",required=True)
-    for cmd in ("doctor","discover-profiles","inspect","discover","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","scale","destroy","logs","update"): sub.add_parser(cmd)
+    for cmd in ("doctor","discover-profiles","inspect","discover","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","scale","restore","destroy","logs","update"): sub.add_parser(cmd)
     x=sub.add_parser("init")
     for k in ("name","account","profile","region","repository"): x.add_argument("--"+k,required=True)
     x.add_argument("--environment",choices=["development","staging","production"],required=True); x.add_argument("--mode",choices=["new","existing"],required=True); x.add_argument("--budget",type=float,required=True); x.add_argument("--state-bucket",default="")
     x=sub.add_parser("plan"); x.add_argument("--pattern",choices=["static","ecs","dynamodb","rds-postgres","lambda","github-oidc","ec2","lightsail","amplify","mongodb-atlas","bedrock-access","eks","guided"],required=True); x.add_argument("--estimate",type=float,required=True); x.add_argument("--priced-on",required=True); x.add_argument("--source",required=True); x.add_argument("--assumptions",required=True)
     x=sub.add_parser("prepare-static"); x.add_argument("--spa",action="store_true")
+    x.add_argument("--domain-name",default=""); x.add_argument("--hosted-zone-id",default="")
     x=sub.add_parser("prepare-ecs")
     for k in ("vpc-id","public-subnet-ids","private-subnet-ids"): x.add_argument("--"+k,required=True)
     x.add_argument("--container-port",type=int,default=8080); x.add_argument("--desired-count",type=int,default=1)
+    x.add_argument("--secrets-file",default="")
     x=sub.add_parser("prepare-dynamodb"); x.add_argument("--hash-key",required=True); x.add_argument("--hash-key-type",default="S")
     x.add_argument("--range-key",default=""); x.add_argument("--range-key-type",default="S")
     x=sub.add_parser("prepare-rds-postgres")
@@ -1651,14 +1774,17 @@ def parser():
     x.add_argument("--instance-types",default="t3.medium"); x.add_argument("--desired-size",type=int,default=2)
     x.add_argument("--min-size",type=int,default=1); x.add_argument("--max-size",type=int,default=3)
     for cmd in ("prepare-stop","prepare-start","prepare-backup"): sub.add_parser(cmd)
-    x=sub.add_parser("prepare-scale"); x.add_argument("--desired-count",type=int,required=True)
+    x=sub.add_parser("prepare-scale"); x.add_argument("--desired-count",type=int,default=None)
+    x.add_argument("--desired-size",type=int,default=None); x.add_argument("--min-size",type=int,default=None); x.add_argument("--max-size",type=int,default=None)
+    x=sub.add_parser("prepare-restore"); x.add_argument("--snapshot-identifier",required=True); x.add_argument("--new-instance-identifier",required=True)
     x=sub.add_parser("prepare-release"); x.add_argument("--artifact",required=True)
-    x=sub.add_parser("approve"); x.add_argument("--kind",choices=["infra","release","rollback","stop","start","backup","scale","github-pr"],required=True)
+    x=sub.add_parser("approve"); x.add_argument("--kind",choices=["infra","release","rollback","stop","start","backup","scale","restore","github-pr"],required=True)
     x=sub.add_parser("github-template"); x.add_argument("--role",required=True); x.add_argument("--artifact",required=True)
     x=sub.add_parser("prepare-github-pr"); x.add_argument("--role",required=True); x.add_argument("--artifact",required=True)
     sub.add_parser("github-pr")
     x=sub.add_parser("price-check"); x.add_argument("--service",default="s3"); x.add_argument("--volume-type",default="Standard")
     x.add_argument("--resource",default="vcpu"); x.add_argument("--instance-class",default="db.t4g.micro"); x.add_argument("--engine",default="postgres")
+    x.add_argument("--architecture",default="x86_64"); x.add_argument("--capacity-mode",default="on-demand")
     x=sub.add_parser("compare"); x.add_argument("--target",required=True)
     x=sub.add_parser("check-credentials"); x.add_argument("--profile",required=True)
     return pa
@@ -1683,10 +1809,15 @@ def main(argv=None):
                     plan=plan_object(c,inspect(p.root),a); p.save("plan.json",plan); p.stage("PLANNED"); result=plan
             elif a.cmd=="estimate": result=p.get("plan.json")["cost"]
             elif a.cmd=="prepare-static":
-                with p.lock(): result=prepare_static(p,c,a.spa)
+                with p.lock(): result=prepare_static(p,c,a.spa,a.domain_name,a.hosted_zone_id)
             elif a.cmd=="prepare-ecs":
+                secrets_text=""
+                if a.secrets_file:
+                    secrets_path=Path(a.secrets_file); require(secrets_path.is_file() and not secrets_path.is_symlink(),"--secrets-file must be an existing, non-symlink file.")
+                    secrets_text=secrets_path.read_text(encoding="utf-8")
                 with p.lock(): result=prepare_infra("ecs",p,c,vpc_id=a.vpc_id,public_subnet_ids=a.public_subnet_ids,
-                                                     private_subnet_ids=a.private_subnet_ids,container_port=a.container_port,desired_count=a.desired_count)
+                                                     private_subnet_ids=a.private_subnet_ids,container_port=a.container_port,desired_count=a.desired_count,
+                                                     secrets=secrets_text,secret_values=secrets_text)
             elif a.cmd=="prepare-dynamodb":
                 with p.lock(): result=prepare_infra("dynamodb",p,c,hash_key=a.hash_key,hash_key_type=a.hash_key_type,
                                                      range_key=a.range_key,range_key_type=a.range_key_type)
@@ -1722,8 +1853,15 @@ def main(argv=None):
             elif a.cmd in ("prepare-stop","prepare-start","prepare-backup"):
                 with p.lock(): result=prepare_lifecycle(a.cmd.removeprefix("prepare-"),p,c)
             elif a.cmd=="prepare-scale":
-                with p.lock(): result=prepare_lifecycle("scale",p,c,desired_count=a.desired_count)
-            elif a.cmd in ("stop","start","backup","scale"):
+                if current_pattern(p)=="eks":
+                    require(a.desired_size is not None and a.min_size is not None and a.max_size is not None,"eks scale requires --desired-size, --min-size and --max-size.")
+                    with p.lock(): result=prepare_lifecycle("scale",p,c,desired_size=a.desired_size,min_size=a.min_size,max_size=a.max_size)
+                else:
+                    require(a.desired_count is not None,"--desired-count is required for this pattern's scale action.")
+                    with p.lock(): result=prepare_lifecycle("scale",p,c,desired_count=a.desired_count)
+            elif a.cmd=="prepare-restore":
+                with p.lock(): result=prepare_lifecycle("restore",p,c,snapshot_identifier=a.snapshot_identifier,new_instance_identifier=a.new_instance_identifier)
+            elif a.cmd in ("stop","start","backup","scale","restore"):
                 pattern=p.get("plan.json").get("pattern") if p.p("plan.json").is_file() else None
                 if pattern in LIFECYCLE_ADAPTERS and a.cmd in LIFECYCLE_ADAPTERS[pattern]:
                     with p.lock(): result=run_lifecycle(a.cmd,p,c)
@@ -1738,7 +1876,7 @@ def main(argv=None):
             elif a.cmd=="rollback":
                 with p.lock(): result=rollback(p,c)
             elif a.cmd=="github-check": result=github_check(p,c)
-            elif a.cmd=="price-check": result=price_check(c,a.service,volume_type=a.volume_type,resource=a.resource,instance_class=a.instance_class,engine=a.engine)
+            elif a.cmd=="price-check": result=price_check(c,a.service,volume_type=a.volume_type,resource=a.resource,instance_class=a.instance_class,engine=a.engine,architecture=a.architecture,capacity_mode=a.capacity_mode)
             elif a.cmd=="compare": result=compare_environments(p,a.target)
             elif a.cmd=="github-template":
                 with p.lock(): result=github_template(p,c,a)
