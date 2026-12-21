@@ -23,6 +23,6 @@ Use exact installed script path in your real app. See skills/adie/references/12-
 - install: Windows, Linux/macOS and Python installers.
 - docs: architecture, employee/admin guides, live acceptance criteria.
 - examples: static web, MERN and Next/FastAPI planning fixtures.
-- tests and GitHub CI: local regression suite (202 tests) plus lint (ruff/mypy) and per-module `terraform fmt`/`validate`/checkov jobs.
+- tests and GitHub CI: local regression suite (211 tests) plus lint (ruff/mypy) and per-module `terraform fmt`/`validate`/checkov jobs.
 ## Read before deployment
 See SECURITY.md, docs/ADMIN-GUIDE.md, docs/ACCEPTANCE.md and docs/ARCHITECTURE.md. No code can guarantee agent safety if credentials or terminal are unrestricted. All live AWS, Terraform provider, GitHub and agent compatibility acceptance tests require an authorized sandbox and human review. Never store AWS credentials in GitHub. Local plan estimates are supplied, not measured bills. Private GitHub distribution: create your private repo and push this reviewed package yourself. Do not commit .adie or secret files.

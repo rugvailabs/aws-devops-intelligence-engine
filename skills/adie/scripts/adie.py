@@ -300,7 +300,18 @@ def aws(cfg, *args, timeout=90, json_result=True, region=None):
     return json.loads(raw) if json_result and raw.strip() else ({} if json_result else raw)
 
 def identity(cfg):
-    response = aws(cfg, "sts", "get-caller-identity")
+    try:
+        response = aws(cfg, "sts", "get-caller-identity")
+    except Refusal:
+        # An expired SSO session (or any other auth failure) surfaces here, mid-workflow,
+        # not just in the standalone check-credentials diagnostic - give the same
+        # auth-method-aware guidance here too, so the human knows the one unavoidable
+        # thing to do, and re-running this exact command afterward resumes automatically:
+        # nothing about the saved plan/review/approval state is touched by an auth failure.
+        method = detect_auth_method(cfg["profile"])
+        guidance = AUTH_METHOD_GUIDANCE.get(method, AUTH_METHOD_GUIDANCE["unconfigured"]).format(profile=cfg["profile"])
+        raise Refusal(f"Could not verify AWS identity for profile {cfg['profile']!r} ({method}). {guidance} "
+                       "Run check-credentials to confirm, then retry this exact command - it resumes automatically from here.")
     require(response.get("Account") == cfg["account_id"], "AWS ACCOUNT MISMATCH: stop; confirm authorized profile.")
     arn = response.get("Arn", "")
     require(arn.startswith(("arn:aws:iam::", "arn:aws:sts::")) and not arn.endswith(":root"), "Only commercial AWS non-root identities supported.")
@@ -372,8 +383,16 @@ def verify_audit_chain(p):
         prev=claimed
     return {"entries":n,"intact":True}
 
+DATABASE_LABELS={"MongoDB","PostgreSQL","MySQL","Redis","SQLite"}
+INTEGRATION_LABELS={"Stripe","Twilio","SendGrid","Auth0","Firebase","Elasticsearch","AWS SDK","LLM integration"}
+
 def inspect(root):
-    found=[]; frameworks=set(); databases=set(); env_names=set(); count=0; truncated=False
+    found=[]; frameworks=set(); databases=set(); integrations=set(); env_names=set(); count=0; truncated=False
+    buckets={"frameworks":frameworks,"databases":databases,"integrations":integrations}
+    def bucket_for(label):
+        if label in DATABASE_LABELS: return "databases"
+        if label in INTEGRATION_LABELS: return "integrations"
+        return "frameworks"
     for d, dirs, files in os.walk(root, followlinks=False):
         dirs[:] = sorted(x for x in dirs if x not in SKIP and not x.startswith(".") and not (Path(d)/x).is_symlink())
         for name in sorted(files):
@@ -400,21 +419,23 @@ def inspect(root):
                         try:
                             obj=json.loads(p.read_text(encoding="utf-8"))
                             deps=set(obj.get("dependencies",{}))|set(obj.get("devDependencies",{}))
-                            for dep,label in {"next":"Next.js","react":"React","vite":"Vite","express":"Express","@nestjs/core":"NestJS","vue":"Vue","@angular/core":"Angular","mongoose":"MongoDB","mongodb":"MongoDB","pg":"PostgreSQL","mysql2":"MySQL","redis":"Redis"}.items():
-                                if dep in deps: (databases if label in {"MongoDB","PostgreSQL","MySQL","Redis"} else frameworks).add(label)
+                            for dep,label in {"next":"Next.js","react":"React","vite":"Vite","express":"Express","@nestjs/core":"NestJS","vue":"Vue","@angular/core":"Angular","mongoose":"MongoDB","mongodb":"MongoDB","pg":"PostgreSQL","mysql2":"MySQL","redis":"Redis",
+                                               "stripe":"Stripe","twilio":"Twilio","@sendgrid/mail":"SendGrid","auth0":"Auth0","firebase":"Firebase","@elastic/elasticsearch":"Elasticsearch","aws-sdk":"AWS SDK","@aws-sdk/client-s3":"AWS SDK","openai":"LLM integration"}.items():
+                                if dep in deps: buckets[bucket_for(label)].add(label)
                             frameworks.add("Node.js")
                         except (ValueError,TypeError,AttributeError): pass
                     else:
                         s=p.read_text(encoding="utf-8",errors="replace").lower()
-                        for needle,label in {"fastapi":"FastAPI","django":"Django","flask":"Flask","torch":"PyTorch","tensorflow":"TensorFlow","psycopg":"PostgreSQL","postgresql":"PostgreSQL","pymongo":"MongoDB","mysql":"MySQL","redis":"Redis","sqlite":"SQLite","openai":"LLM integration","boto3":"AWS SDK"}.items():
-                            if re.search(r"\b"+needle+r"\b",s): (databases if label in {"MongoDB","PostgreSQL","MySQL","Redis","SQLite"} else frameworks).add(label)
+                        for needle,label in {"fastapi":"FastAPI","django":"Django","flask":"Flask","torch":"PyTorch","tensorflow":"TensorFlow","psycopg":"PostgreSQL","postgresql":"PostgreSQL","pymongo":"MongoDB","mysql":"MySQL","redis":"Redis","sqlite":"SQLite","openai":"LLM integration","boto3":"AWS SDK",
+                                              "stripe":"Stripe","twilio":"Twilio","sendgrid":"SendGrid","auth0":"Auth0","firebase":"Firebase","elasticsearch":"Elasticsearch"}.items():
+                            if re.search(r"\b"+needle+r"\b",s): buckets[bucket_for(label)].add(label)
             # Only example-variable NAMES; do not read real .env.
             if name in (".env.example",".env.sample","env.example") and p.stat().st_size<100000:
                 for line in p.read_text(encoding="utf-8",errors="replace").splitlines():
                     match=re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=",line)
                     if match: env_names.add(match.group(1))
         if truncated: break
-    return {"frameworks":sorted(frameworks),"database_hints":sorted(databases),"manifest_paths":sorted(found),
+    return {"frameworks":sorted(frameworks),"database_hints":sorted(databases),"integrations":sorted(integrations),"manifest_paths":sorted(found),
             "example_env_names":sorted(env_names),"scan_truncated":truncated,"note":"Heuristic only; verify runtime, ports, workers, storage, build/output, migrations and traffic."}
 
 def recommendation(info):
@@ -1224,7 +1245,40 @@ def check_credentials(profile):
     identity=json.loads(raw) if raw.strip() else {}
     result["status"]="OK"; result["account_id"]=identity.get("Account"); result["arn"]=identity.get("Arn")
     result["next_step"]="Credentials verified - continue with init."
+    try:
+        # Supplementary only: not every principal has organizations:DescribeOrganization,
+        # and a standalone (non-Organizations) account has no organization at all either
+        # way - both cases are a normal Refusal here, not a problem to report.
+        org_raw=run(["aws","--profile",profile,"--region",region_value,"--no-cli-pager","--output","json","organizations","describe-organization"],
+                    config={"profile":profile,"region":region_value},timeout=15)
+        org=(json.loads(org_raw) if org_raw.strip() else {}).get("Organization",{})
+        if org.get("Id"):
+            result["organization_id"]=org["Id"]
+            result["organization_management_account_id"]=org.get("MasterAccountId")
+            result["account_type"]="organization-member"
+        else:
+            result["account_type"]="standalone"
+    except Refusal:
+        result["account_type"]="standalone-or-no-org-read-access"
     return result
+
+def discover_profiles():
+    # Lists configured profile NAMES only, via AWS CLI's own `configure list-profiles` -
+    # never opens or parses ~/.aws/credentials directly, never reads a secret value. Lets
+    # an employee pick from what's already configured instead of having to already know
+    # AWS CLI profile-naming conventions before they can even start.
+    tool,_=locate_tool("aws")
+    if not tool:
+        return {"status":"MISSING_TOOL","profiles":[],"reason":"AWS CLI not found. Run doctor."}
+    try:
+        raw=run(["aws","configure","list-profiles"])
+    except Refusal:
+        raw=""
+    names=[n.strip() for n in raw.splitlines() if n.strip() and PROFILE.fullmatch(n.strip())]
+    profiles=[{"profile":n,"auth_method":detect_auth_method(n)} for n in names]
+    return {"status":"OK" if profiles else "NONE_FOUND","profiles":profiles,
+            "note":"Auth method detected locally only; run check-credentials on the chosen profile to confirm it actually authenticates." if profiles else
+                   "No AWS CLI profiles are configured yet. Run `aws configure sso --profile <name>` (preferred) or `aws configure --profile <name>` yourself in a local terminal."}
 
 def init(p,a):
     require(not p.p("project.json").exists(),"Already initialized; review config before any change.")
@@ -1304,6 +1358,41 @@ DIAGNOSTIC_ADAPTERS = {
     "ec2": diagnose_ec2, "lightsail": diagnose_lightsail, "eks": diagnose_eks,
 }
 
+def _propose_ecs(r):
+    steps=[]
+    if r.get("status")!="ACTIVE": steps.append(f"Service status is {r.get('status')!r}, not ACTIVE - review recent_events below before anything else.")
+    if r.get("desired_count")!=r.get("running_count"): steps.append("Desired and running task counts differ - check recent_log_messages for a crash loop, verify the deployed image digest, and consider `rollback` to the prior task definition if a recent release caused it.")
+    return steps
+def _propose_lambda(r):
+    steps=[]
+    if r.get("state") not in (None,"Active"): steps.append(f"Function state is {r.get('state')!r} - it may still be updating or have failed initialization; check recent_log_messages.")
+    if r.get("last_update_status") not in (None,"Successful"): steps.append("Last update did not succeed - consider `rollback` to the prior published version.")
+    return steps
+def _propose_rds_postgres(r):
+    steps=[]
+    if r.get("status")!="available": steps.append(f"DB status is {r.get('status')!r}, not available - review recent_events for the reason (backup in progress, storage full, failover) before considering stop/start.")
+    if any((dp.get("Average") or 0)>80 for dp in r.get("cpu_utilization_datapoints") or []): steps.append("CPU utilization has exceeded 80% recently - consider a larger instance class or query optimization, within the approved budget.")
+    return steps
+def _propose_ec2(r):
+    steps=[]
+    if r.get("instance_state")!="running": steps.append(f"Instance state is {r.get('instance_state')!r} - confirm this was an intentional `stop`, otherwise `start` it.")
+    if r.get("system_status") not in (None,"ok") or r.get("instance_status") not in (None,"ok"): steps.append("A system or instance status check is failing - review the AWS Health Dashboard; a degraded host may need instance replacement.")
+    return steps
+def _propose_lightsail(r):
+    return [f"Instance state is {r.get('state')!r} - confirm this was an intentional `stop`, otherwise `start` it."] if r.get("state")!="running" else []
+def _propose_eks(r):
+    steps=[]
+    if r.get("cluster_health_issues"): steps.append(f"Cluster reports health issues: {r['cluster_health_issues']} - review each issue code before any change.")
+    if r.get("nodegroup_status")!="ACTIVE": steps.append(f"Node group status is {r.get('nodegroup_status')!r}, not ACTIVE - check its update/scaling configuration.")
+    if r.get("nodegroup_health_issues"): steps.append(f"Node group reports health issues: {r['nodegroup_health_issues']} - review each issue code before any change.")
+    return steps
+# Analysis only - every function here reasons over data diagnose() already fetched, and
+# only ever returns suggested next steps as text. None of them call aws() or mutate
+# anything; "automatically troubleshoot" stops at "automatically explain", on purpose -
+# every actual fix still goes through the same prepare/approve gate as everything else.
+DIAGNOSTIC_PROPOSALS={"ecs":_propose_ecs,"lambda":_propose_lambda,"rds-postgres":_propose_rds_postgres,
+                      "ec2":_propose_ec2,"lightsail":_propose_lightsail,"eks":_propose_eks}
+
 def diagnose(p,cfg):
     guided={"status":"GUIDED_ONLY","task":"diagnose","reference":"references/10-operations.md",
             "action":"No resource mutation executed. Gather scoped evidence, propose reviewed remediation/admin handoff."}
@@ -1313,6 +1402,8 @@ def diagnose(p,cfg):
     inv=verify_inventory(p,cfg)
     result=DIAGNOSTIC_ADAPTERS[pattern](cfg,inv)
     result["pattern"]=pattern; result["warning"]="Read-only snapshot; no resource mutation executed."
+    proposals=DIAGNOSTIC_PROPOSALS[pattern](result)
+    if proposals: result["suggested_next_steps"]=proposals
     p.log("DIAGNOSE_READ_ONLY",pattern=pattern)
     return result
 
@@ -1456,7 +1547,7 @@ def iam_template(p,c):
 
 def parser():
     pa=argparse.ArgumentParser(description=__doc__); pa.add_argument("--project",default="."); pa.add_argument("--version",action="version",version=VERSION); sub=pa.add_subparsers(dest="cmd",required=True)
-    for cmd in ("doctor","inspect","discover","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","destroy","logs","update"): sub.add_parser(cmd)
+    for cmd in ("doctor","discover-profiles","inspect","discover","github-check","iam-template","estimate","status","report","resume","audit","diagnose","optimize","provision","deploy","tf-plan","backup","rollback","prepare-rollback","stop","start","destroy","logs","update"): sub.add_parser(cmd)
     x=sub.add_parser("init")
     for k in ("name","account","profile","region","repository"): x.add_argument("--"+k,required=True)
     x.add_argument("--environment",choices=["development","staging","production"],required=True); x.add_argument("--mode",choices=["new","existing"],required=True); x.add_argument("--budget",type=float,required=True); x.add_argument("--state-bucket",default="")
@@ -1504,6 +1595,7 @@ def main(argv=None):
     try:
         p=Project(a.project)
         if a.cmd=="doctor": result=doctor()
+        elif a.cmd=="discover-profiles": result=discover_profiles()
         elif a.cmd=="check-credentials": result=check_credentials(a.profile)
         elif a.cmd=="inspect": result=inspect(p.root)
         elif a.cmd=="init":

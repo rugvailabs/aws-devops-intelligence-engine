@@ -34,6 +34,13 @@ class TestADIE(unittest.TestCase):
     def test_next_fastapi_detected(self):
         info=adie.inspect(ROOT/"examples/next-fastapi")
         self.assertTrue({"Next.js","FastAPI"}<=set(info["frameworks"])); self.assertIn("PostgreSQL",info["database_hints"])
+    def test_external_integrations_detected_separately_from_frameworks_and_databases(self):
+        (self.root/"package.json").write_text(json.dumps({"dependencies":{"express":"^4","stripe":"^14","mongoose":"^8"}}),encoding="utf-8")
+        info=adie.inspect(self.root)
+        self.assertIn("Stripe",info["integrations"])
+        self.assertNotIn("Stripe",info["frameworks"]); self.assertNotIn("Stripe",info["database_hints"])
+        self.assertIn("MongoDB",info["database_hints"]); self.assertNotIn("MongoDB",info["integrations"])
+        self.assertIn("Express",info["frameworks"])
     def test_env_names_only(self):
         (self.root/".env").write_text("SECRET=do-not-read",encoding="utf-8"); (self.root/".env.example").write_text("DEMO=placeholder",encoding="utf-8")
         info=adie.inspect(self.root); self.assertEqual(info["example_env_names"],["DEMO"]); self.assertNotIn("placeholder",str(info))
@@ -1330,6 +1337,18 @@ class TestADIE(unittest.TestCase):
             result=adie.diagnose(self.p,CFG)
         self.assertEqual(result["status"],"ACTIVE"); self.assertEqual(result["running_count"],2)
         self.assertEqual(result["recent_log_messages"],["hello"]); self.assertEqual(result["pattern"],"ecs")
+        self.assertNotIn("suggested_next_steps",result)  # healthy - nothing to suggest
+    @patch.object(adie,"verify_inventory")
+    def test_diagnose_ecs_unhealthy_proposes_next_step(self, verify_inv):
+        plan=adie.plan_object(CFG,adie.inspect(ROOT/"examples/mern"),args(pattern="ecs"))
+        self.p.save("plan.json",plan); self.p.save("inventory.json",{"config":adie.fingerprint(CFG)})
+        verify_inv.return_value={"cluster_name":"c","service_name":"s","log_group_name":"lg"}
+        with patch.object(adie,"aws") as aws:
+            aws.side_effect=[{"services":[{"status":"ACTIVE","desiredCount":2,"runningCount":0,"pendingCount":0,"events":[]}]},
+                              {"events":[{"message":"CannotPullContainerError"}]}]
+            result=adie.diagnose(self.p,CFG)
+        self.assertIn("suggested_next_steps",result)
+        self.assertTrue(any("crash loop" in s for s in result["suggested_next_steps"]))
     @patch.object(adie,"verify_inventory")
     def test_diagnose_rds_postgres(self, verify_inv):
         plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="rds-postgres"))
@@ -1339,6 +1358,16 @@ class TestADIE(unittest.TestCase):
             aws.side_effect=[{"DBInstances":[{"DBInstanceStatus":"available"}]},{"Events":[{"Message":"backing up"}]},{"Datapoints":[{"Average":12.3}]}]
             result=adie.diagnose(self.p,CFG)
         self.assertEqual(result["status"],"available"); self.assertEqual(result["cpu_utilization_datapoints"],[{"Average":12.3}])
+        self.assertNotIn("suggested_next_steps",result)
+    @patch.object(adie,"verify_inventory")
+    def test_diagnose_rds_postgres_high_cpu_proposes_next_step(self, verify_inv):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="rds-postgres"))
+        self.p.save("plan.json",plan); self.p.save("inventory.json",{"config":adie.fingerprint(CFG)})
+        verify_inv.return_value={"db_instance_identifier":"demo-db"}
+        with patch.object(adie,"aws") as aws:
+            aws.side_effect=[{"DBInstances":[{"DBInstanceStatus":"available"}]},{"Events":[]},{"Datapoints":[{"Average":92.5}]}]
+            result=adie.diagnose(self.p,CFG)
+        self.assertTrue(any("CPU utilization" in s for s in result["suggested_next_steps"]))
     @patch.object(adie,"verify_inventory")
     def test_diagnose_eks(self, verify_inv):
         plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="eks"))
@@ -1352,12 +1381,15 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(adie.parser().parse_args(["diagnose"]).cmd,"diagnose")
 
     # --- check-credentials: pre-init profile diagnosis, SSO/role/static auto-detect ---
-    def configure_get_effect(self,values,sts_response=None,sts_refusal=None):
+    def configure_get_effect(self,values,sts_response=None,sts_refusal=None,org_response=None):
         def side_effect(args,**kw):
             if args[0]=="aws" and len(args)>2 and args[1]=="configure" and args[2]=="get":
                 v=values.get(args[3])
                 if v is None: raise adie.Refusal("not set")
                 return v+"\n"
+            if "organizations" in args:
+                if org_response is None: raise adie.Refusal("not authorized or no organization")
+                return json.dumps(org_response)
             if "sts" in args:
                 if sts_refusal: raise sts_refusal
                 return json.dumps(sts_response or {})
@@ -1408,6 +1440,17 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(result["account_id"],"123456789012")
         self.assertEqual(result["region"],"ap-south-1")
         self.assertIn("init",result["next_step"])
+        self.assertEqual(result["account_type"],"standalone-or-no-org-read-access")
+    @patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True))
+    @patch.object(adie,"run")
+    def test_check_credentials_detects_organization_membership(self, run, _):
+        run.side_effect=self.configure_get_effect({"aws_access_key_id":"AKIAEXAMPLE","aws_secret_access_key":"secretvalue","region":"ap-south-1"},
+                                                    sts_response={"Account":"123456789012","Arn":"arn:aws:iam::123456789012:user/adie-sandbox"},
+                                                    org_response={"Organization":{"Id":"o-example","MasterAccountId":"111111111111"}})
+        result=adie.check_credentials("adie-sandbox")
+        self.assertEqual(result["account_type"],"organization-member")
+        self.assertEqual(result["organization_id"],"o-example")
+        self.assertEqual(result["organization_management_account_id"],"111111111111")
     @patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True))
     @patch.object(adie,"run")
     def test_check_credentials_auth_failed_no_raw_error_leaked(self, run, _):
@@ -1496,4 +1539,38 @@ class TestADIE(unittest.TestCase):
         result=adie.doctor()
         self.assertIn("aws",result["path_warnings"])
         self.assertTrue(result["tools"]["aws"])
+
+    # --- discover-profiles: pick from what's configured, never read a secret ------
+    @patch.object(adie,"locate_tool",return_value=(None,False))
+    def test_discover_profiles_missing_tool(self, _):
+        self.assertEqual(adie.discover_profiles()["status"],"MISSING_TOOL")
+    @patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True))
+    @patch.object(adie,"run")
+    def test_discover_profiles_none_found(self, run, _):
+        run.return_value=""
+        result=adie.discover_profiles()
+        self.assertEqual(result["status"],"NONE_FOUND")
+        self.assertIn("aws configure sso",result["note"])
+    @patch.object(adie,"locate_tool",return_value=("/usr/bin/aws",True))
+    @patch.object(adie,"run")
+    def test_discover_profiles_lists_names_and_auth_method(self, run, _):
+        def side_effect(args,**kw):
+            if args==["aws","configure","list-profiles"]: return "adie-sandbox\nadie-sso\n"
+            if args[3]=="aws_access_key_id" and args[-1]=="adie-sandbox": return "AKIAEXAMPLE\n"
+            raise adie.Refusal("not set")
+        run.side_effect=side_effect
+        result=adie.discover_profiles()
+        self.assertEqual(result["status"],"OK")
+        by_name={p["profile"]:p["auth_method"] for p in result["profiles"]}
+        self.assertEqual(by_name["adie-sandbox"],"static-credentials")
+        self.assertEqual(by_name["adie-sso"],"unconfigured")
+    def test_discover_profiles_cli_registered(self):
+        self.assertEqual(adie.parser().parse_args(["discover-profiles"]).cmd,"discover-profiles")
+
+    # --- identity(): expired/broken credentials give auth-method-aware guidance ---
+    @patch.object(adie,"aws",side_effect=adie.Refusal("sts command failed"))
+    @patch.object(adie,"detect_auth_method",return_value="sso")
+    def test_identity_auth_failure_gives_sso_guidance_and_resumes(self, _, __):
+        with self.assertRaisesRegex(adie.Refusal,"aws sso login --profile sandbox"):
+            adie.identity(CFG)
 if __name__=="__main__": unittest.main()

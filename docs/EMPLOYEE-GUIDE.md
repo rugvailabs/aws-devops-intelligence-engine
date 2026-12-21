@@ -17,7 +17,9 @@ User-scope install (default) covers every project on your machine; project scope
 
 ## 3. Set up AWS access yourself, in a real local terminal
 
-This is the step most likely to go wrong, so do it carefully. Ask your administrator which authentication method your organization uses - usually one of these two:
+First, ask your agent to run `discover-profiles` - if your administrator (or a past project) already set up an AWS profile on your machine, it'll show up there with its detected type (SSO, static keys, etc.), and you can skip straight to step 4. You don't need to already know AWS CLI conventions to use this - it just lists what exists.
+
+If nothing shows up, this is the step most likely to go wrong, so do it carefully. Ask your administrator which authentication method your organization uses - usually one of these two:
 
 **AWS SSO / IAM Identity Center (preferred - no long-lived secret ever stored on your machine):**
 - Open an actual terminal application on your own computer - PowerShell, Command Prompt, Git Bash, or Terminal.app. **Not** a browser tab, not AWS CloudShell, not anything your agent opens for you. Those run somewhere else, are not visible to the tools on your machine, and commands typed there will not take effect locally.
@@ -36,7 +38,7 @@ Before `init`, ask your agent to run `check-credentials --profile <name>` (or ru
 - `UNCONFIGURED` - this profile doesn't exist yet. Go back to step 3.
 - `INCOMPLETE` - something is set up but missing a piece (the `missing` list says which, and `next_step` says exactly what to run). Go back to step 3 for just that value.
 - `AUTH_FAILED` - everything is present and well-formed locally, but AWS rejected it. For SSO, this almost always means you need to run `aws sso login --profile <name>` again (see step 3) - re-run `check-credentials` afterward to confirm, then continue. For static keys, it usually means the key/secret pair is incomplete, mismatched, or expired - re-run `aws configure` with the complete pair from your administrator rather than guessing which half is wrong.
-- `OK` - you're ready for `init`. It also shows your AWS account ID and identity ARN so you can confirm it's the right account before doing anything else.
+- `OK` - you're ready for `init`. It also shows your AWS account ID and identity ARN, and whether the account is standalone or part of an AWS Organization, so you can confirm it's the right account before doing anything else.
 
 If you're not sure whether you're in the right terminal, run `doctor` - its `hostname` and `home` fields should match your own computer. A browser-based remote shell (like AWS CloudShell) will show different values, which is the tell that commands typed there won't reach your actual machine.
 
@@ -69,7 +71,7 @@ Open your actual application folder in Claude Code or Codex - not the ADIE skill
 
 "Use ADIE to deploy this approved static application, verify HTTPS, and prepare the GitHub OIDC workflow for administrator review."
 
-"Use ADIE to check on my database - is it healthy, any errors in the last hour?" (read-only `diagnose`, no approval needed)
+"Use ADIE to check on my database - is it healthy, any errors in the last hour?" (read-only `diagnose`, no approval needed - if it finds something wrong, it suggests a likely cause and next step, but never fixes it without you approving that separately)
 
 "Use ADIE to pause my EC2 instance overnight to save cost, with a backup first." (asks for a `backup` approval, then a `stop` approval)
 
