@@ -10,6 +10,12 @@ rm -f /opt/app/.env
 touch /opt/app/.env
 chmod 600 /opt/app/.env
 chown root:root /opt/app/.env
+%{ if has_secrets ~}
+aws ssm get-parameters-by-path --region ${region} --path "${secrets_path}" --recursive --with-decryption --query "Parameters[].[Name,Value]" --output text | while IFS=$'\t' read -r name value; do
+  key=$(basename "$name")
+  printf '%s=%s\n' "$key" "$value" >> /opt/app/.env
+done
+%{ endif ~}
 command -v nginx >/dev/null 2>&1 || dnf install -y nginx
 command -v ${runtime_check} >/dev/null 2>&1 || dnf install -y ${runtime_package}
 cat > /etc/systemd/system/adie-app.service <<'UNIT'

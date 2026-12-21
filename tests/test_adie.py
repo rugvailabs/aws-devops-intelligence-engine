@@ -1182,6 +1182,26 @@ class TestADIE(unittest.TestCase):
         with patch.object(adie.time,"sleep"):
             with self.assertRaisesRegex(adie.Refusal,"did not reach Success"):
                 adie.deploy_ec2(self.p,CFG)
+    def test_prepare_ec2_with_secrets_round_trip(self):
+        # GIndustries gap #18 (EC2 slice): same Terraform-side aws_ssm_parameter shape as
+        # ecs, verified fresh for EC2's own consumption mechanism (deploy.sh.tpl fetches
+        # and writes them before app start - no container agent to inject them for EC2).
+        self.planned_ec2()
+        secrets_json=json.dumps({"DB_PASSWORD":"hunter2"})
+        adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a",app_port=3000,app_runtime="node",app_entrypoint="server.js",
+                            secrets=secrets_json,secret_values=secrets_json)
+        v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
+        self.assertEqual(v["secrets"],["DB_PASSWORD"]); self.assertEqual(v["secret_values"],{"DB_PASSWORD":"hunter2"})
+    def test_ec2_secret_value_never_echoed_in_prepare_infra_result(self):
+        self.planned_ec2()
+        secrets_json=json.dumps({"DB_PASSWORD":"supersecretvalue"})
+        result=adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a",app_port=3000,app_runtime="node",app_entrypoint="server.js",
+                                   secrets=secrets_json,secret_values=secrets_json)
+        self.assertNotIn("supersecretvalue",str(result))
+    def test_ec2_secrets_cli_flag_registered(self):
+        ns=adie.parser().parse_args(["prepare-ec2","--vpc-id","vpc-1","--subnet-id","subnet-a","--app-port","3000",
+                                      "--app-runtime","node","--app-entrypoint","server.js","--secrets-file","secrets.json"])
+        self.assertEqual(ns.secrets_file,"secrets.json")
     def test_run_ssm_deploy_bounded_polls_never_succeeding(self):
         with patch.object(adie,"aws") as aws, patch.object(adie.time,"sleep") as sleep:
             aws.side_effect=[{"Command":{"CommandId":"cmd-3"}}]+[{"Status":"InProgress"}]*adie.SSM_DEPLOY_MAX_POLLS

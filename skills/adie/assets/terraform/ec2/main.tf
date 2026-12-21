@@ -50,11 +50,26 @@ variable "app_runtime" {
 variable "app_entrypoint" {
   type = string
 }
+variable "secrets" {
+  # Names of app secrets to expose to the instance; each becomes one SecureString SSM
+  # parameter. Values live only in var.secret_values, never here. Same Terraform-side
+  # shape as the ecs pattern's own secrets - verified fresh, not blindly ported, that EC2's
+  # *consumption* side genuinely differs: there is no container agent to inject these
+  # automatically, so deploy.sh.tpl explicitly fetches and writes them before app start.
+  type    = list(string)
+  default = []
+}
+variable "secret_values" {
+  type      = map(string)
+  default   = {}
+  sensitive = true
+}
 
 locals {
   runtime_check   = var.app_runtime == "node" ? "node" : "python3"
   runtime_package = var.app_runtime == "node" ? "nodejs" : "python3"
   exec_start      = var.app_runtime == "node" ? "/usr/bin/node /opt/app/${var.app_entrypoint}" : "/usr/bin/python3 /opt/app/${var.app_entrypoint}"
+  secrets_path    = "/${var.resource_name}/secrets/"
 }
 
 provider "aws" {
@@ -206,6 +221,26 @@ resource "aws_iam_role_policy" "instance_artifacts" {
   })
 }
 
+resource "aws_ssm_parameter" "secrets" {
+  for_each = toset(var.secrets)
+  name     = "${local.secrets_path}${each.value}"
+  type     = "SecureString"
+  value    = var.secret_values[each.value]
+}
+resource "aws_iam_role_policy" "instance_secrets" {
+  count = length(var.secrets) > 0 ? 1 : 0
+  name  = "${var.resource_name}-secrets"
+  role  = aws_iam_role.instance.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["ssm:GetParametersByPath"]
+      Resource = "arn:aws:ssm:${var.region}:${var.account_id}:parameter${local.secrets_path}*"
+    }]
+  })
+}
+
 # Bounded deploy mechanism (never AWS-RunShellScript's free-form commands): every
 # parameter is pattern-validated, the script itself is fixed/reviewed content baked in
 # at apply time (runtime/entrypoint/port are infra-reviewed, not passed per deploy) -
@@ -240,6 +275,8 @@ resource "aws_ssm_document" "deploy" {
           runtime_check   = local.runtime_check
           runtime_package = local.runtime_package
           exec_start      = local.exec_start
+          has_secrets     = length(var.secrets) > 0
+          secrets_path    = local.secrets_path
         }))
       }
     }]
