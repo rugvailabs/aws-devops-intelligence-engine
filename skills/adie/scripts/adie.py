@@ -2,6 +2,7 @@
 """ADIE local preview: explicit, bounded operations; no arbitrary shell executor."""
 from __future__ import annotations
 import argparse
+import csv
 from contextlib import contextmanager
 import datetime as dt
 import hashlib
@@ -11,17 +12,19 @@ import mimetypes
 import os
 from pathlib import Path
 import platform
+import queue
 import re
 import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc9"
+VERSION = "2.0.0-rc10"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -889,28 +892,6 @@ def bootstrap_terraform():
     return {"status": "INSTALLED", "path": str(dest), "version": version,
             "note": "If this isn't picked up immediately, close and reopen your terminal."}
 
-def _tf_json_failure_detail(stdout):
-    # GIndustries gap #12: a `-json` machine-readable run (currently only `terraform
-    # apply`) gets its stdout parsed for resource-level diagnostics on failure instead
-    # of being discarded outright. Terraform's own diagnostic summaries are deliberately
-    # general ("no specific details about values," per Terraform's own docs) - still
-    # scanned through the same secret-pattern check as everything else before being
-    # shown, never trusted blindly.
-    failed_resources, error_summaries = set(), set()
-    for line in stdout.splitlines():
-        try: msg = json.loads(line)
-        except ValueError: continue
-        if msg.get("type") == "apply_errored":
-            addr = ((msg.get("hook") or {}).get("resource") or {}).get("addr")
-            if addr: failed_resources.add(addr)
-        if msg.get("type") == "diagnostic" and (msg.get("diagnostic") or {}).get("severity") == "error":
-            summary = msg["diagnostic"].get("summary", "")
-            if summary and not PROTECTED.search(summary.encode("utf-8", "ignore")): error_summaries.add(summary)
-    detail = ""
-    if failed_resources: detail += " Resource(s) that failed: " + ", ".join(sorted(failed_resources)) + "."
-    if error_summaries: detail += " Error summary: " + " | ".join(sorted(error_summaries)) + "."
-    return detail
-
 # Bounded failure recovery: a narrow, recognized-transient class of AWS-side failure
 # (throttling, service unavailability, a dropped connection) is retried a small capped
 # number of times - never a business-judgment refusal, never any other tool's failure
@@ -922,7 +903,7 @@ AWS_TRANSIENT_ERROR_RE = re.compile(r"Throttling|RequestLimitExceeded|TooManyReq
 AWS_TRANSIENT_MAX_RETRIES = 3
 AWS_TRANSIENT_BACKOFF_SECONDS = 2
 
-def run(args, cwd=None, config=None, timeout=90, diagnose_json=False, retry_transient=False):
+def run(args, cwd=None, config=None, timeout=90, retry_transient=False):
     tool, _ = locate_tool(args[0])
     require(tool, f"Missing tool: {args[0]}. Run doctor.")
     attempts = AWS_TRANSIENT_MAX_RETRIES+1 if retry_transient else 1
@@ -936,8 +917,7 @@ def run(args, cwd=None, config=None, timeout=90, diagnose_json=False, retry_tran
             break
         time.sleep(AWS_TRANSIENT_BACKOFF_SECONDS*(attempt+1))
     # Do not print raw stderr: it may contain credentials, tokens or customer data.
-    detail = _tf_json_failure_detail(proc.stdout) if diagnose_json and proc.returncode != 0 else ""
-    require(proc.returncode == 0, f"{args[0]} command failed (code {proc.returncode}).{detail} Review sanitized local diagnostics; do not retry blindly.")
+    require(proc.returncode == 0, f"{args[0]} command failed (code {proc.returncode}). Review sanitized local diagnostics; do not retry blindly.")
     return proc.stdout
 
 def aws(cfg, *args, timeout=90, json_result=True, region=None):
@@ -1047,6 +1027,34 @@ def resolve_company_session(p, cfg):
     return {**cfg, "_session_access_key_id": creds["AccessKeyId"], "_session_secret_access_key": creds["SecretAccessKey"],
             "_session_token": creds["SessionToken"]}
 
+def _pid_alive(pid):
+    # Informational only - the result only ever changes a refusal MESSAGE, never
+    # whether the lock is honored, and never auto-removes anything. Returns True/False
+    # only when reasonably confident; None ("could not determine") must never be
+    # treated as "confirmed stale" by any caller. No dependency (no psutil in this
+    # zero-dependency project) - PID reuse after a long-dead process is an accepted,
+    # narrow residual risk of any dependency-free liveness check.
+    if sys.platform == "win32":
+        try:
+            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                                  capture_output=True, text=True, timeout=5).stdout
+        except Exception:
+            return None
+        try:
+            rows = list(csv.reader(io.StringIO(out)))
+        except csv.Error:
+            return None
+        return any(len(row) >= 2 and row[1] == str(pid) for row in rows)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return None
+
 class Project:
     def __init__(self, root):
         self.root = Path(root).expanduser().resolve()
@@ -1060,9 +1068,23 @@ class Project:
         self.dir.mkdir(mode=0o700,exist_ok=True)
         path=self.dir/"operation.lock"
         try: path.mkdir(mode=0o700)
-        except FileExistsError: raise Refusal("Another operation or stale operation lock exists. Reconcile with administrator; never remove it blindly.")
+        except FileExistsError:
+            detail=""
+            try: info=read_json(path/"info.json")
+            except Refusal: info={}
+            if info.get("pid") is not None:
+                alive=_pid_alive(info["pid"])
+                who=f" Held by PID {info['pid']} ({info.get('command','unknown command')}), started {info.get('started_at','an unknown time')}."
+                if alive is True: detail=who+" That process still appears to be running."
+                elif alive is False: detail=who+" That process no longer appears to be running - this looks stale, but an administrator must still manually confirm (no terraform process is actually touching this project) before removing .adie/operation.lock themselves."
+                else: detail=who+" Could not determine whether that process is still running."
+            raise Refusal("Another operation or stale operation lock exists."+detail+" Reconcile with administrator; never remove it blindly.")
+        write_json(path/"info.json",{"pid":os.getpid(),"command":" ".join(sys.argv),"started_at":now().isoformat()})
         try: yield
-        finally: path.rmdir()
+        finally:
+            try: (path/"info.json").unlink()
+            except FileNotFoundError: pass
+            path.rmdir()
     def p(self,n): return self.dir/n
     def config(self): return validate_config(read_json(self.p("project.json")))
     def save(self,n,obj): write_json(self.p(n),obj)
@@ -1231,8 +1253,8 @@ def template_files(pattern,tf):
         require(files.get(name)==filehash(source),f"Template modified: {name!r}; require administrator review outside V1.")
     return files
 
-def tf_run(proj,cfg,*args,timeout=600,diagnose_json=False):
-    return run(["terraform","-chdir="+str(proj.tf),*args],config=cfg,timeout=timeout,diagnose_json=diagnose_json)
+def tf_run(proj,cfg,*args,timeout=600):
+    return run(["terraform","-chdir="+str(proj.tf),*args],config=cfg,timeout=timeout)
 
 def check_changes(doc,allowed_types=None):
     types=allowed_types if allowed_types is not None else set().union(*(spec["types"] for spec in PATTERNS.values()))
@@ -1596,6 +1618,168 @@ def run_lifecycle(action,p,cfg):
     except Exception:
         p.stage(action.upper()+"_RECONCILE_REQUIRED"); raise
 
+# Root-cause fix (kalanestham real-world deployment: a silent terminal for an unknown
+# duration, with no way to tell working/stuck/failed apart): a saved plan is always
+# create-only (check_changes() above refuses update/delete/replace outright), so an
+# apply attempt that errors before any resource reaches apply_complete has mutated
+# nothing - re-applying the identical saved plan from scratch is always safe. Terraform
+# itself also independently refuses a stale saved plan ("Saved plan is stale") if real
+# state has diverged from what the plan was computed against, so this is defense in
+# depth, not the only thing standing between a bad retry and reality - but auto-retry
+# is still only ever attempted pre-mutation, never after.
+TF_STATE_LOCK_RE = re.compile(r"Error acquiring the state lock")
+AWS_CREDENTIAL_EXPIRY_RE = re.compile(r"ExpiredToken(?:Exception)?|RequestExpired|InvalidClientTokenId|"
+                                       r"security token included in the request is expired")
+PROVISION_STALL_SECONDS = 90
+
+def _parse_apply_line(line):
+    # Pure and side-effect-free on purpose: the live progress print and the final
+    # classification both need the exact same parse, and this is independently
+    # unit-testable without any subprocess/thread involved.
+    try: msg = json.loads(line)
+    except ValueError: return None
+    t = msg.get("type")
+    addr = ((msg.get("hook") or {}).get("resource") or {}).get("addr")
+    secs = (msg.get("hook") or {}).get("elapsed_seconds")
+    if t == "apply_start" and addr:
+        return {"kind": "resource_start", "addr": addr, "display": f"Creating {addr}..."}
+    if t == "apply_progress" and addr:
+        return {"kind": "resource_progress", "addr": addr, "elapsed_seconds": secs,
+                "display": f"{addr}: still creating... ({secs}s elapsed)" if secs is not None else f"{addr}: still creating..."}
+    if t == "apply_complete" and addr:
+        return {"kind": "resource_complete", "addr": addr, "elapsed_seconds": secs,
+                "display": f"{addr}: creation complete after {secs}s" if secs is not None else f"{addr}: creation complete"}
+    if t == "apply_errored" and addr:
+        return {"kind": "resource_errored", "addr": addr, "display": f"{addr}: creation failed"}
+    if t == "diagnostic" and (msg.get("diagnostic") or {}).get("severity") == "error":
+        diag = msg["diagnostic"]
+        return {"kind": "diagnostic_error", "summary": diag.get("summary", "") or "", "detail": diag.get("detail", "") or ""}
+    return None
+
+def _classify_apply_outcome(diagnostics, failed_resources, completed_resources, mutated, killed_by_timeout, timeout):
+    # Never printed/returned raw: every diagnostic string is dropped (not substituted)
+    # if it matches the same PROTECTED secret-pattern check used everywhere else in
+    # this file, exactly like the mechanism it replaces - see git history for the prior
+    # _tf_json_failure_detail(), folded in here since this is now its only caller.
+    def clean(text):
+        return "" if not text or PROTECTED.search(text.encode("utf-8", "ignore")) else text
+    texts = [(clean(d["summary"]), clean(d["detail"])) for d in diagnostics]
+    combined = " ".join(s + " " + d for s, d in texts)
+    resume = (" To resume: re-run tf-plan, approve --kind infra, then provision - Terraform state already "
+              "reflects what succeeded, so only the remaining resources will be planned, never re-created.")
+    if killed_by_timeout:
+        return {"status": "failed", "retryable": False,
+                "message": (f"terraform apply exceeded the {timeout}s limit and was terminated; never auto-retried "
+                             "after ADIE itself had to kill the process - only after a clean error response. This may "
+                             "leave an orphaned Terraform state lock (no automatic lease/expiry on the remote state "
+                             "backend); confirm no terraform process is actually still running before anyone "
+                             "investigates further." + resume)}
+    if TF_STATE_LOCK_RE.search(combined):
+        detail = next((d for s, d in texts if d), "")
+        return {"status": "failed", "retryable": False,
+                "message": ("Terraform state is locked." + (f" {detail}" if detail else "") +
+                             " Confirm with an administrator or the AWS console that no other operation is genuinely "
+                             "in progress before anyone manually runs terraform force-unlock themselves - ADIE never "
+                             "does this automatically.")}
+    if AWS_CREDENTIAL_EXPIRY_RE.search(combined):
+        return {"status": "failed", "retryable": False, "credential_expired": True,
+                "message": "AWS session expired mid-apply."}
+    if AWS_TRANSIENT_ERROR_RE.search(combined) and not mutated:
+        return {"status": "transient_retryable", "reason": combined.strip()[:200]}
+    detail = ""
+    if failed_resources: detail += " Resource(s) that failed: " + ", ".join(sorted(failed_resources)) + "."
+    if completed_resources: detail += " Resource(s) already created: " + ", ".join(sorted(completed_resources)) + "."
+    summaries = sorted({s for s, _ in texts if s})
+    if summaries: detail += " Error summary: " + " | ".join(summaries) + "."
+    return {"status": "failed", "retryable": False, "message": ("terraform apply failed." + detail + resume)}
+
+def tf_apply_monitored(p, cfg, plan_file="approved.tfplan", timeout=2400):
+    tool, _ = locate_tool("terraform")
+    require(tool, "Missing tool: terraform. Run doctor.")
+    args = [tool, "-chdir="+str(p.tf), "apply", "-json", "-input=false", "-no-color", plan_file]
+    for attempt in range(AWS_TRANSIENT_MAX_RETRIES+1):
+        outcome = _tf_apply_once(p, cfg, args, timeout)
+        if outcome["status"] == "completed":
+            return
+        if outcome["status"] == "transient_retryable" and attempt < AWS_TRANSIENT_MAX_RETRIES:
+            p.log("PROVISION_RETRYING", attempt=attempt+1, reason=outcome.get("reason", ""))
+            time.sleep(AWS_TRANSIENT_BACKOFF_SECONDS*(attempt+1))
+            continue
+        if outcome.get("credential_expired"):
+            method = detect_auth_method(cfg["profile"])
+            guidance = AUTH_METHOD_GUIDANCE.get(method, AUTH_METHOD_GUIDANCE["unconfigured"]).format(profile=cfg["profile"])
+            note = ("No resources had finished being created yet - safe to simply retry after refreshing."
+                    if not outcome.get("mutated") else
+                    "Some resources were already created before this happened; Terraform state reflects that - "
+                    "refresh your session, then resume with tf-plan, approve --kind infra, then provision as usual.")
+            raise Refusal(f"{outcome['message']} {guidance} {note}")
+        if outcome["status"] == "transient_retryable":
+            raise Refusal(f"terraform apply kept failing with a recognized-transient error after "
+                           f"{AWS_TRANSIENT_MAX_RETRIES+1} attempts: {outcome.get('reason','')} "
+                           "No resources had finished being created yet, so nothing was mutated, but this stopped "
+                           "retrying automatically rather than looping indefinitely; reconcile the underlying AWS "
+                           "issue, then simply retry provision.")
+        raise Refusal(outcome["message"])
+
+def _tf_apply_once(p, cfg, args, timeout):
+    checkpoint = {"status": "RUNNING", "started_at": now().isoformat(), "resources": {}}
+    p.save("provision-progress.json", checkpoint)
+    line_queue = queue.Queue()
+    # bufsize=1 (line-buffered) is required: the default block-buffers the *reading*
+    # side in this process regardless of how promptly terraform itself flushes, which
+    # would silently defeat "real-time." stderr is merged in (not read separately) so a
+    # pre-JSON-view fatal error (e.g. the binary failing to start) is never missed.
+    proc = subprocess.Popen(args, env=clean_env(cfg), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, bufsize=1)
+    checkpoint["pid"] = proc.pid
+
+    def reader():
+        try:
+            for raw_line in proc.stdout: line_queue.put(raw_line)
+        finally:
+            line_queue.put(None)
+    threading.Thread(target=reader, daemon=True).start()
+
+    diagnostics, failed_resources, completed_resources = [], set(), set()
+    mutated, killed_by_timeout, stalled_logged = False, False, False
+    start = time.monotonic()
+    while True:
+        elapsed = time.monotonic() - start
+        if elapsed > timeout:
+            proc.kill(); proc.wait(); killed_by_timeout = True
+            break
+        try:
+            raw_line = line_queue.get(timeout=min(PROVISION_STALL_SECONDS, max(timeout-elapsed, 0.1)))
+        except queue.Empty:
+            if not stalled_logged:
+                p.log("PROVISION_STALLED", elapsed_seconds=int(elapsed)); stalled_logged = True
+            checkpoint.update(status="STALLED", elapsed_seconds=int(elapsed)); p.save("provision-progress.json", checkpoint)
+            continue
+        if raw_line is None:
+            break
+        stalled_logged = False
+        event = _parse_apply_line(raw_line)
+        if event is None: continue
+        if event["kind"] == "resource_start": checkpoint["resources"][event["addr"]] = {"status": "running"}
+        elif event["kind"] == "resource_progress": checkpoint["resources"].setdefault(event["addr"], {})["status"] = "running"
+        elif event["kind"] == "resource_complete":
+            completed_resources.add(event["addr"]); mutated = True
+            checkpoint["resources"].setdefault(event["addr"], {})["status"] = "complete"
+        elif event["kind"] == "resource_errored":
+            failed_resources.add(event["addr"]); checkpoint["resources"].setdefault(event["addr"], {})["status"] = "errored"
+        elif event["kind"] == "diagnostic_error":
+            diagnostics.append(event)
+        if "display" in event: print(event["display"])
+        checkpoint.update(status="RUNNING", elapsed_seconds=int(time.monotonic()-start)); p.save("provision-progress.json", checkpoint)
+    proc.wait()
+    if not killed_by_timeout and proc.returncode == 0:
+        checkpoint.update(status="COMPLETED", elapsed_seconds=int(time.monotonic()-start)); p.save("provision-progress.json", checkpoint)
+        return {"status": "completed"}
+    outcome = _classify_apply_outcome(diagnostics, failed_resources, completed_resources, mutated, killed_by_timeout, timeout)
+    outcome["mutated"] = mutated
+    checkpoint.update(status="FAILED", elapsed_seconds=int(time.monotonic()-start)); p.save("provision-progress.json", checkpoint)
+    return outcome
+
 def provision(p,cfg):
     r=checked_review(p,cfg,"infra"); verify_state_bucket(cfg)
     pattern=p.get("plan.json")["pattern"]; spec=pattern_spec(pattern)
@@ -1603,7 +1787,7 @@ def provision(p,cfg):
     require(check_changes(json.loads(tf_run(p,cfg,"show","-json","approved.tfplan")),spec["types"])==r["changes"],"Plan review changed.")
     consume(p,"infra"); p.stage("PROVISIONING")
     try:
-        tf_run(p,cfg,"apply","-json","-input=false","-no-color","approved.tfplan",timeout=2400,diagnose_json=True)
+        tf_apply_monitored(p,cfg,"approved.tfplan",timeout=2400)
         o=json.loads(tf_run(p,cfg,"output","-json"))
         inv={"config":fingerprint(cfg),**{k:o[k]["value"] for k in spec["outputs"]}}
         p.save("inventory.json",inv); verify_inventory(p,cfg); p.stage("PROVISIONED")
@@ -2977,6 +3161,7 @@ def main(argv=None):
             elif a.cmd in ("status","resume","audit"):
                 result={"identity":identity(c),"record":report(p),"action":"Read-only; reconcile externally before any retry."}
                 if p.p("inventory.json").exists(): result["static_inventory_verified"]=verify_inventory(p,c)
+                if p.p("provision-progress.json").exists(): result["provision_progress"]=p.get("provision-progress.json")
             else:
                 result={"status":"GUIDED_ONLY","task":a.cmd,"reference":"references/10-operations.md","action":"No resource mutation executed. Gather scoped evidence, propose reviewed remediation/admin handoff."}
         output(result); return 0

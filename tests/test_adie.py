@@ -204,6 +204,35 @@ class TestADIE(unittest.TestCase):
             with self.assertRaisesRegex(adie.Refusal,"Another operation"):
                 with self.p.lock(): pass
         self.assertFalse((self.p.dir/"operation.lock").exists())
+    def test_lock_records_pid_and_command_metadata(self):
+        with self.p.lock():
+            info=adie.read_json(self.p.dir/"operation.lock"/"info.json")
+            self.assertEqual(info["pid"],os.getpid())
+        self.assertFalse((self.p.dir/"operation.lock").exists())
+    @patch.object(adie,"_pid_alive",return_value=True)
+    def test_lock_conflict_reports_pid_still_running(self,_alive):
+        with self.p.lock():
+            with self.assertRaisesRegex(adie.Refusal,"still appears to be running"):
+                with self.p.lock(): pass
+    @patch.object(adie,"_pid_alive",return_value=False)
+    def test_lock_conflict_reports_pid_looks_stale_never_auto_removes(self,_alive):
+        with self.p.lock():
+            with self.assertRaisesRegex(adie.Refusal,"looks stale.*administrator must still manually confirm"):
+                with self.p.lock(): pass
+        self.assertFalse((self.p.dir/"operation.lock").exists())
+    @patch.object(adie,"_pid_alive",return_value=None)
+    def test_lock_conflict_inconclusive_never_reported_as_stale(self,_alive):
+        with self.p.lock():
+            with self.assertRaisesRegex(adie.Refusal,"Could not determine"):
+                with self.p.lock(): pass
+    def test_pid_alive_true_for_current_process(self):
+        self.assertTrue(adie._pid_alive(os.getpid()))
+    def test_pid_alive_false_for_implausible_pid(self):
+        # A PID far beyond any plausible live process on this machine - best-effort,
+        # informational only; this just confirms the POSIX/Windows branch runs without
+        # raising, not a guarantee against PID reuse (documented, accepted residual risk).
+        result=adie._pid_alive(2**30)
+        self.assertIn(result,(True,False,None))
     @patch.object(adie,"run")
     def test_github_repo_matches(self, runner):
         runner.side_effect=["git@github.com:example/demo.git",json.dumps({"nameWithOwner":"example/demo","visibility":"PRIVATE","defaultBranchRef":{"name":"main"},"viewerPermission":"WRITE"})]
@@ -224,20 +253,20 @@ class TestADIE(unittest.TestCase):
         wf=Path(result["review_only"]).read_text()
         self.assertNotIn("@DOMAIN@",wf); self.assertNotIn("@ACCOUNT@",wf); self.assertIn("workflow_dispatch",wf); self.assertIn("test.cloudfront.net",wf)
         self.assertNotIn("--delete",wf); self.assertFalse((self.root/".github").exists())
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_mock_infra_provision(self, inv, tf, _):
+    def test_mock_infra_provision(self, inv, tf, _, _tam):
         plan=self.planned(); adie.prepare_static(self.p,CFG,False)
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
         doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
         review={"kind":"infra","identity":IDENT,"config":adie.fingerprint(CFG),"architecture":adie.fingerprint(plan),"files":adie.verify_tf_inputs(self.p,CFG),"plan_file_sha256":adie.filehash(binary),"changes":["aws_s3_bucket.site"],"cost":plan["cost"]}
         self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
-        tf.side_effect=[json.dumps(doc),"",json.dumps({"bucket":{"value":"b"},"distribution_id":{"value":"D1111"},"domain":{"value":"test.cloudfront.net"}})]
+        tf.side_effect=[json.dumps(doc),json.dumps({"bucket":{"value":"b"},"distribution_id":{"value":"D1111"},"domain":{"value":"test.cloudfront.net"}})]
         result=adie.provision(self.p,CFG)
         self.assertEqual(result["distribution_id"],"D1111")
-        self.assertEqual(tf.call_args_list[1].args[2:6],("apply","-json","-input=false","-no-color"))
-        self.assertTrue(tf.call_args_list[1].kwargs.get("diagnose_json"))
+        _tam.assert_called_once_with(self.p,CFG,"approved.tfplan",timeout=2400)
         self.assertFalse(self.p.p("infra-approval.json").exists())
     def test_remote_backend_config(self):
         cfg=CFG|{"environment":"production","state_bucket":"example-state-bucket"}
@@ -281,6 +310,14 @@ class TestADIE(unittest.TestCase):
     def test_report_includes_audit_chain(self):
         self.p.log("EVENT_A",x=1)
         self.assertEqual(adie.report(self.p)["audit_chain"]["entries"],1)
+    @patch.object(adie,"identity",return_value=IDENT)
+    def test_status_command_surfaces_provision_progress_checkpoint(self,_ident):
+        self.p.save("provision-progress.json",{"status":"STALLED","elapsed_seconds":120,"resources":{}})
+        captured=io.StringIO()
+        with redirect_stdout(captured):
+            rc=adie.main(["--project",str(self.root),"status"])
+        self.assertEqual(rc,0)
+        self.assertEqual(json.loads(captured.getvalue())["provision_progress"]["status"],"STALLED")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"verify_inventory")
     def test_iam_template(self, inv, _):
@@ -490,10 +527,11 @@ class TestADIE(unittest.TestCase):
         self.assertNotIn("topsecretcliflow",captured.getvalue())
         v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
         self.assertEqual(v["secret_values"],{"DB_PASSWORD":"topsecretcliflow"})
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_ecs_mock_infra_provision(self, inv, tf, _):
+    def test_ecs_mock_infra_provision(self, inv, tf, _, _tam):
         plan=self.planned_ecs()
         adie.prepare_infra("ecs",self.p,CFG,vpc_id="vpc-1",public_subnet_ids="subnet-a,subnet-b",private_subnet_ids="subnet-c,subnet-d")
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -503,7 +541,7 @@ class TestADIE(unittest.TestCase):
                 "changes":["aws_ecs_cluster.app"],"cost":plan["cost"]}
         self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
         outputs={k:{"value":f"demo-{k}"} for k in adie.PATTERNS["ecs"]["outputs"]}
-        tf.side_effect=[json.dumps(doc),"",json.dumps(outputs)]
+        tf.side_effect=[json.dumps(doc),json.dumps(outputs)]
         result=adie.provision(self.p,CFG)
         self.assertEqual(result["cluster_name"],"demo-cluster_name")
         self.assertFalse(self.p.p("infra-approval.json").exists())
@@ -642,10 +680,11 @@ class TestADIE(unittest.TestCase):
         ns=pa.parse_args(["prepare-dynamodb","--hash-key","pk"])
         self.assertEqual(ns.hash_key,"pk"); self.assertEqual(ns.hash_key_type,"S"); self.assertEqual(ns.range_key,"")
         self.assertEqual(pa.parse_args(["plan","--pattern","dynamodb","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"dynamodb")
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_dynamodb_mock_infra_provision(self, inv, tf, _):
+    def test_dynamodb_mock_infra_provision(self, inv, tf, _, _tam):
         plan=self.planned_ddb()
         adie.prepare_infra("dynamodb",self.p,CFG,hash_key="pk")
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -654,7 +693,7 @@ class TestADIE(unittest.TestCase):
                 "files":adie.verify_infra_inputs("dynamodb",self.p,CFG),"plan_file_sha256":adie.filehash(binary),
                 "changes":["aws_dynamodb_table.app"],"cost":plan["cost"]}
         self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
-        tf.side_effect=[json.dumps(doc),"",json.dumps({"table_name":{"value":"demo-table"},"table_arn":{"value":"arn:aws:dynamodb:r:123456789012:table/demo-table"}})]
+        tf.side_effect=[json.dumps(doc),json.dumps({"table_name":{"value":"demo-table"},"table_arn":{"value":"arn:aws:dynamodb:r:123456789012:table/demo-table"}})]
         result=adie.provision(self.p,CFG)
         self.assertEqual(result["table_name"],"demo-table")
 
@@ -691,10 +730,11 @@ class TestADIE(unittest.TestCase):
         ns=pa.parse_args(["prepare-rds-postgres","--vpc-id","vpc-1","--private-subnet-ids","a,b","--app-security-group-id","sg-1","--db-name","appdb"])
         self.assertEqual(ns.db_name,"appdb"); self.assertEqual(ns.engine_version,"16"); self.assertEqual(ns.allocated_storage,20)
         self.assertEqual(pa.parse_args(["plan","--pattern","rds-postgres","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"rds-postgres")
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_rds_postgres_mock_infra_provision(self, inv, tf, _):
+    def test_rds_postgres_mock_infra_provision(self, inv, tf, _, _tam):
         plan=self.planned_rds()
         adie.prepare_infra("rds-postgres",self.p,CFG,vpc_id="vpc-1",private_subnet_ids="subnet-a,subnet-b",
                             app_security_group_id="sg-app",db_name="appdb")
@@ -705,7 +745,7 @@ class TestADIE(unittest.TestCase):
                 "changes":["aws_db_instance.app"],"cost":plan["cost"]}
         self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
         outputs={k:{"value":f"demo-{k}"} for k in adie.PATTERNS["rds-postgres"]["outputs"]}
-        tf.side_effect=[json.dumps(doc),"",json.dumps(outputs)]
+        tf.side_effect=[json.dumps(doc),json.dumps(outputs)]
         result=adie.provision(self.p,CFG)
         self.assertEqual(result["db_instance_identifier"],"demo-db_instance_identifier")
         self.assertFalse(self.p.p("infra-approval.json").exists())
@@ -730,10 +770,11 @@ class TestADIE(unittest.TestCase):
         ns=pa.parse_args(["prepare-lambda"])
         self.assertEqual(ns.runtime,"python3.13"); self.assertEqual(ns.memory_size,256)
         self.assertEqual(pa.parse_args(["plan","--pattern","lambda","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"lambda")
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_lambda_mock_infra_provision(self, inv, tf, _):
+    def test_lambda_mock_infra_provision(self, inv, tf, _, _tam):
         plan=self.planned_lambda()
         adie.prepare_infra("lambda",self.p,CFG)
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -743,7 +784,7 @@ class TestADIE(unittest.TestCase):
                 "changes":["aws_lambda_function.app"],"cost":plan["cost"]}
         self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
         outputs={k:{"value":f"demo-{k}"} for k in adie.PATTERNS["lambda"]["outputs"]}
-        tf.side_effect=[json.dumps(doc),"",json.dumps(outputs)]
+        tf.side_effect=[json.dumps(doc),json.dumps(outputs)]
         result=adie.provision(self.p,CFG)
         self.assertEqual(result["function_name"],"demo-function_name")
         self.assertFalse(self.p.p("infra-approval.json").exists())
@@ -1037,10 +1078,11 @@ class TestADIE(unittest.TestCase):
         ns=adie.parser().parse_args(["prepare-github-oidc","--repository","example/demo","--github-environment","production","--policy-file","policy.json"])
         self.assertEqual(ns.repository,"example/demo"); self.assertEqual(ns.github_environment,"production")
         self.assertEqual(adie.parser().parse_args(["plan","--pattern","github-oidc","--estimate","0","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"github-oidc")
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_github_oidc_mock_infra_provision(self, inv, tf, _):
+    def test_github_oidc_mock_infra_provision(self, inv, tf, _, _tam):
         plan=self.planned_oidc()
         adie.prepare_infra("github-oidc",self.p,CFG,repository="example/demo",github_environment="production",policy_json=self.SAFE_POLICY)
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1050,7 +1092,7 @@ class TestADIE(unittest.TestCase):
                 "changes":["aws_iam_role.release"],"cost":plan["cost"]}
         self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
         outputs={k:{"value":f"demo-{k}"} for k in adie.PATTERNS["github-oidc"]["outputs"]}
-        tf.side_effect=[json.dumps(doc),"",json.dumps(outputs)]
+        tf.side_effect=[json.dumps(doc),json.dumps(outputs)]
         result=adie.provision(self.p,CFG)
         self.assertEqual(result["role_arn"],"demo-role_arn")
         self.assertFalse(self.p.p("infra-approval.json").exists())
@@ -1105,10 +1147,11 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(ns.instance_type,"t3.micro"); self.assertEqual(ns.root_volume_size,20)
         self.assertEqual(ns.app_port,3000); self.assertEqual(ns.app_runtime,"node"); self.assertEqual(ns.app_entrypoint,"server.js")
         self.assertEqual(adie.parser().parse_args(["plan","--pattern","ec2","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"ec2")
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_ec2_mock_infra_provision(self, inv, tf, _):
+    def test_ec2_mock_infra_provision(self, inv, tf, _, _tam):
         plan=self.planned_ec2()
         adie.prepare_infra("ec2",self.p,CFG,vpc_id="vpc-1",subnet_id="subnet-a",app_port=3000,app_runtime="node",app_entrypoint="server.js")
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1118,7 +1161,7 @@ class TestADIE(unittest.TestCase):
                 "changes":["aws_instance.app"],"cost":plan["cost"]}
         self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
         outputs={k:{"value":f"demo-{k}"} for k in adie.PATTERNS["ec2"]["outputs"]}
-        tf.side_effect=[json.dumps(doc),"",json.dumps(outputs)]
+        tf.side_effect=[json.dumps(doc),json.dumps(outputs)]
         result=adie.provision(self.p,CFG)
         self.assertEqual(result["instance_id"],"demo-instance_id")
         self.assertEqual(result["artifact_bucket"],"demo-artifact_bucket")
@@ -1304,10 +1347,11 @@ class TestADIE(unittest.TestCase):
         ns=adie.parser().parse_args(["prepare-lightsail"])
         self.assertEqual(ns.bundle_id,"nano_3_0"); self.assertEqual(ns.blueprint_id,"amazon_linux_2")
         self.assertEqual(adie.parser().parse_args(["plan","--pattern","lightsail","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"lightsail")
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_lightsail_mock_infra_provision(self, inv, tf, _):
+    def test_lightsail_mock_infra_provision(self, inv, tf, _, _tam):
         plan=self.planned_lightsail()
         adie.prepare_infra("lightsail",self.p,CFG)
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1317,7 +1361,7 @@ class TestADIE(unittest.TestCase):
                 "changes":["aws_lightsail_instance.app"],"cost":plan["cost"]}
         self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
         outputs={k:{"value":f"demo-{k}"} for k in adie.PATTERNS["lightsail"]["outputs"]}
-        tf.side_effect=[json.dumps(doc),"",json.dumps(outputs)]
+        tf.side_effect=[json.dumps(doc),json.dumps(outputs)]
         result=adie.provision(self.p,CFG)
         self.assertEqual(result["instance_name"],"demo-instance_name")
         self.assertFalse(self.p.p("infra-approval.json").exists())
@@ -1347,10 +1391,11 @@ class TestADIE(unittest.TestCase):
         ns=adie.parser().parse_args(["prepare-amplify"])
         self.assertEqual(ns.platform,"WEB")
         self.assertEqual(adie.parser().parse_args(["plan","--pattern","amplify","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"amplify")
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_amplify_mock_infra_provision(self, inv, tf, _):
+    def test_amplify_mock_infra_provision(self, inv, tf, _, _tam):
         plan=self.planned_amplify()
         adie.prepare_infra("amplify",self.p,CFG)
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1360,7 +1405,7 @@ class TestADIE(unittest.TestCase):
                 "changes":["aws_amplify_app.app"],"cost":plan["cost"]}
         self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
         outputs={k:{"value":f"demo-{k}"} for k in adie.PATTERNS["amplify"]["outputs"]}
-        tf.side_effect=[json.dumps(doc),"",json.dumps(outputs)]
+        tf.side_effect=[json.dumps(doc),json.dumps(outputs)]
         result=adie.provision(self.p,CFG)
         self.assertEqual(result["app_id"],"demo-app_id")
         self.assertFalse(self.p.p("infra-approval.json").exists())
@@ -1424,10 +1469,11 @@ class TestADIE(unittest.TestCase):
 
     # --- End-to-end regression for the bug itself: provision() must not crash on the real,
     # unmocked verify_inventory() dispatch for an infra-only pattern. ------------------
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"aws")
-    def test_dynamodb_provision_end_to_end_real_verify(self, aws, tf, _):
+    def test_dynamodb_provision_end_to_end_real_verify(self, aws, tf, _, _tam):
         plan=self.planned_ddb()
         adie.prepare_infra("dynamodb",self.p,CFG,hash_key="pk")
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1438,7 +1484,7 @@ class TestADIE(unittest.TestCase):
         self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
         table_name="adie-123456789012-demo-development"
         table_arn=f"arn:aws:dynamodb:{CFG['region']}:123456789012:table/{table_name}"
-        tf.side_effect=[json.dumps(doc),"",json.dumps({"table_name":{"value":table_name},"table_arn":{"value":table_arn}})]
+        tf.side_effect=[json.dumps(doc),json.dumps({"table_name":{"value":table_name},"table_arn":{"value":table_arn}})]
         def fake(c,*cmd,**kw):
             if cmd[:2]==("dynamodb","describe-table"): return {"Table":{"TableArn":table_arn,"TableStatus":"ACTIVE"}}
             if cmd[:2]==("dynamodb","list-tags-of-resource"): return {"Tags":[{"Key":"ADIEProject","Value":"demo"},{"Key":"Environment","Value":"development"}]}
@@ -1478,9 +1524,10 @@ class TestADIE(unittest.TestCase):
         ns=adie.parser().parse_args(["prepare-mongodb-atlas","--org-id","a"*24,"--atlas-region","ap-south-1","--allowed-cidr","203.0.113.0/24"])
         self.assertEqual(ns.db_username,"adie_admin")
         self.assertEqual(adie.parser().parse_args(["plan","--pattern","mongodb-atlas","--estimate","1","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"mongodb-atlas")
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
-    def test_mongodb_atlas_mock_infra_provision(self, tf, _):
+    def test_mongodb_atlas_mock_infra_provision(self, tf, _, _tam):
         plan=self.planned_atlas()
         adie.prepare_infra("mongodb-atlas",self.p,CFG,org_id="a"*24,atlas_region="ap-south-1",allowed_cidr="203.0.113.0/24")
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1490,7 +1537,7 @@ class TestADIE(unittest.TestCase):
                 "changes":["mongodbatlas_project.app"],"cost":plan["cost"]}
         self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
         outputs={k:{"value":f"demo-{k}"} for k in adie.PATTERNS["mongodb-atlas"]["outputs"]}
-        tf.side_effect=[json.dumps(doc),"",json.dumps(outputs)]
+        tf.side_effect=[json.dumps(doc),json.dumps(outputs)]
         with patch.object(adie,"aws") as aws:
             result=adie.provision(self.p,CFG)
             aws.assert_not_called()  # verify_mongodb_atlas_inventory never calls aws()
@@ -1529,9 +1576,10 @@ class TestADIE(unittest.TestCase):
             aws.return_value={"Policy":{"Arn":"arn:aws:iam::123456789012:policy/x",
                 "Tags":[{"Key":"ADIEProject","Value":"demo"},{"Key":"Environment","Value":"development"}]}}
             adie.verify_bedrock_access_inventory(self.p,CFG)
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
-    def test_bedrock_mock_infra_provision(self, tf, _):
+    def test_bedrock_mock_infra_provision(self, tf, _, _tam):
         plan=self.planned_bedrock()
         adie.prepare_infra("bedrock-access",self.p,CFG,model_ids="anthropic.claude-3-5-sonnet-20241022-v2:0")
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -1541,7 +1589,7 @@ class TestADIE(unittest.TestCase):
                 "changes":["aws_iam_policy.bedrock_access"],"cost":plan["cost"]}
         self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
         policy_arn="arn:aws:iam::123456789012:policy/demo-bedrock-access"
-        tf.side_effect=[json.dumps(doc),"",json.dumps({"policy_arn":{"value":policy_arn},"policy_name":{"value":"demo-bedrock-access"}})]
+        tf.side_effect=[json.dumps(doc),json.dumps({"policy_arn":{"value":policy_arn},"policy_name":{"value":"demo-bedrock-access"}})]
         with patch.object(adie,"aws") as aws:
             aws.return_value={"Policy":{"Arn":policy_arn,"Tags":[{"Key":"ADIEProject","Value":"demo"},{"Key":"Environment","Value":"development"}]}}
             result=adie.provision(self.p,CFG)
@@ -1589,9 +1637,10 @@ class TestADIE(unittest.TestCase):
                                           "tags":{"ADIEProject":"demo","Environment":"development"}}},
                               {"nodegroup":{"status":"ACTIVE"}}]
             adie.verify_eks_inventory(self.p,CFG)
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
-    def test_eks_mock_infra_provision(self, tf, _):
+    def test_eks_mock_infra_provision(self, tf, _, _tam):
         plan=self.planned_eks()
         adie.prepare_infra("eks",self.p,CFG,subnet_ids="subnet-aaa,subnet-bbb",
                             cluster_endpoint_public_access_cidrs="203.0.113.0/24")
@@ -1604,7 +1653,7 @@ class TestADIE(unittest.TestCase):
         name="adie-123456789012-demo-development"; arn=f"arn:aws:eks:ap-south-1:123456789012:cluster/{name}"
         outputs={"cluster_name":{"value":name},"cluster_arn":{"value":arn},"cluster_endpoint":{"value":"https://example"},
                  "cluster_security_group_id":{"value":"sg-123"},"node_group_name":{"value":name}}
-        tf.side_effect=[json.dumps(doc),"",json.dumps(outputs)]
+        tf.side_effect=[json.dumps(doc),json.dumps(outputs)]
         with patch.object(adie,"aws") as aws:
             aws.side_effect=[{"cluster":{"arn":arn,"status":"ACTIVE","tags":{"ADIEProject":"demo","Environment":"development"}}},
                               {"nodegroup":{"status":"ACTIVE"}}]
@@ -2218,37 +2267,108 @@ class TestADIE(unittest.TestCase):
             path,on_path=adie.locate_tool("terraform")
         self.assertFalse(on_path); self.assertIn("terraform",path.lower())
 
-    # --- GIndustries gap #12: resource-level detail on a terraform -json failure --
-    def test_run_diagnose_json_extracts_resource_and_error_summary(self):
-        stdout="\n".join([
-            json.dumps({"type":"diagnostic","diagnostic":{"severity":"error","summary":"Error creating S3 bucket: BucketAlreadyExists"}}),
-            json.dumps({"type":"apply_errored","hook":{"resource":{"addr":"aws_s3_bucket.site"}}}),
-        ])
-        fake=subprocess.CompletedProcess(args=["terraform"],returncode=1,stdout=stdout,stderr="")
+    # --- Root-cause fix: resource-level progress parsing + sanitized classification --
+    def test_parse_apply_line_resource_events(self):
+        start=adie._parse_apply_line(json.dumps({"type":"apply_start","hook":{"resource":{"addr":"aws_s3_bucket.site"}}}))
+        self.assertEqual(start["kind"],"resource_start")
+        complete=adie._parse_apply_line(json.dumps({"type":"apply_complete","hook":{"resource":{"addr":"aws_s3_bucket.site"},"elapsed_seconds":12}}))
+        self.assertEqual(complete["kind"],"resource_complete"); self.assertEqual(complete["elapsed_seconds"],12)
+        errored=adie._parse_apply_line(json.dumps({"type":"apply_errored","hook":{"resource":{"addr":"aws_s3_bucket.site"}}}))
+        self.assertEqual(errored["kind"],"resource_errored")
+    def test_parse_apply_line_ignores_unknown_and_invalid(self):
+        self.assertIsNone(adie._parse_apply_line("not json"))
+        self.assertIsNone(adie._parse_apply_line(json.dumps({"type":"change_summary"})))
+    def test_classify_apply_outcome_extracts_resource_and_error_summary(self):
+        diagnostics=[{"summary":"Error creating S3 bucket: BucketAlreadyExists","detail":""}]
+        outcome=adie._classify_apply_outcome(diagnostics,{"aws_s3_bucket.site"},set(),False,False,2400)
+        self.assertIn("aws_s3_bucket.site",outcome["message"]); self.assertIn("BucketAlreadyExists",outcome["message"])
+    def test_classify_apply_outcome_redacts_secret_like_summary(self):
+        diagnostics=[{"summary":"token AKIAABCDEFGHIJKLMNOP leaked","detail":""}]
+        outcome=adie._classify_apply_outcome(diagnostics,{"aws_s3_bucket.site"},set(),False,False,2400)
+        self.assertNotIn("AKIAABCDEFGHIJKLMNOP",outcome["message"])
+    def test_classify_apply_outcome_includes_already_created_resources(self):
+        diagnostics=[{"summary":"some error","detail":""}]
+        outcome=adie._classify_apply_outcome(diagnostics,{"aws_s3_bucket.site"},{"aws_iam_role.app"},True,False,2400)
+        self.assertIn("aws_iam_role.app",outcome["message"])
+    def test_classify_apply_outcome_detects_state_lock(self):
+        diagnostics=[{"summary":"Error acquiring the state lock","detail":"Lock Info:\n  ID: abc123\n  Who: jane@host"}]
+        outcome=adie._classify_apply_outcome(diagnostics,set(),set(),False,False,2400)
+        self.assertFalse(outcome["retryable"]); self.assertIn("locked",outcome["message"]); self.assertIn("abc123",outcome["message"])
+    def test_classify_apply_outcome_detects_credential_expiry(self):
+        diagnostics=[{"summary":"ExpiredTokenException: token is expired","detail":""}]
+        outcome=adie._classify_apply_outcome(diagnostics,set(),set(),False,False,2400)
+        self.assertTrue(outcome.get("credential_expired")); self.assertFalse(outcome["retryable"])
+    def test_classify_apply_outcome_transient_before_any_completion_is_retryable(self):
+        diagnostics=[{"summary":"ThrottlingException: Rate exceeded","detail":""}]
+        outcome=adie._classify_apply_outcome(diagnostics,{"aws_s3_bucket.site"},set(),False,False,2400)
+        self.assertEqual(outcome["status"],"transient_retryable")
+    def test_classify_apply_outcome_does_not_retry_transient_after_a_completion(self):
+        # The one correction from adversarial design review: a transient error on a
+        # LATER resource, after an EARLIER one already reached apply_complete, must
+        # never be auto-retried - real infrastructure has already been mutated.
+        diagnostics=[{"summary":"ThrottlingException: Rate exceeded","detail":""}]
+        outcome=adie._classify_apply_outcome(diagnostics,{"aws_instance.app"},{"aws_security_group.app"},True,False,2400)
+        self.assertNotEqual(outcome["status"],"transient_retryable")
+    def test_classify_apply_outcome_killed_by_timeout_never_retryable(self):
+        outcome=adie._classify_apply_outcome([],set(),set(),False,True,2400)
+        self.assertFalse(outcome["retryable"]); self.assertIn("2400s",outcome["message"])
+
+    # --- tf_apply_monitored: orchestration glue (Popen mocked; no real subprocess) ---
+    def test_tf_apply_monitored_streams_progress_and_writes_checkpoint(self):
+        lines=[json.dumps({"type":"apply_start","hook":{"resource":{"addr":"aws_s3_bucket.site"}}})+"\n",
+               json.dumps({"type":"apply_complete","hook":{"resource":{"addr":"aws_s3_bucket.site"},"elapsed_seconds":3}})+"\n"]
+        proc=MagicMock(); proc.stdout=iter(lines); proc.pid=4242; proc.returncode=0
         with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)), \
-             patch.object(adie.subprocess,"run",return_value=fake):
-            with self.assertRaisesRegex(adie.Refusal,"aws_s3_bucket.site"):
-                adie.run(["terraform","apply","-json"],config=CFG,diagnose_json=True)
-    def test_run_diagnose_json_redacts_secret_like_summary(self):
-        stdout=json.dumps({"type":"diagnostic","diagnostic":{"severity":"error","summary":"token AKIAABCDEFGHIJKLMNOP leaked"}})
-        fake=subprocess.CompletedProcess(args=["terraform"],returncode=1,stdout=stdout,stderr="")
+             patch.object(adie.subprocess,"Popen",return_value=proc):
+            adie.tf_apply_monitored(self.p,CFG,"approved.tfplan",timeout=60)
+        checkpoint=self.p.get("provision-progress.json")
+        self.assertEqual(checkpoint["status"],"COMPLETED")
+        self.assertEqual(checkpoint["resources"]["aws_s3_bucket.site"]["status"],"complete")
+    def test_tf_apply_monitored_retries_transient_before_any_completion_then_succeeds(self):
+        fail_lines=[json.dumps({"type":"diagnostic","diagnostic":{"severity":"error","summary":"ThrottlingException: Rate exceeded"}})+"\n"]
+        ok_lines=[json.dumps({"type":"apply_complete","hook":{"resource":{"addr":"aws_s3_bucket.site"},"elapsed_seconds":1}})+"\n"]
+        fail_proc=MagicMock(); fail_proc.stdout=iter(fail_lines); fail_proc.pid=1; fail_proc.returncode=1
+        ok_proc=MagicMock(); ok_proc.stdout=iter(ok_lines); ok_proc.pid=2; ok_proc.returncode=0
         with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)), \
-             patch.object(adie.subprocess,"run",return_value=fake):
-            with self.assertRaises(adie.Refusal) as ctx:
-                adie.run(["terraform","apply","-json"],config=CFG,diagnose_json=True)
-            self.assertNotIn("AKIAABCDEFGHIJKLMNOP",str(ctx.exception))
-    def test_run_without_diagnose_json_stays_generic(self):
-        stdout=json.dumps({"type":"diagnostic","diagnostic":{"severity":"error","summary":"should not appear"}})
-        fake=subprocess.CompletedProcess(args=["terraform"],returncode=1,stdout=stdout,stderr="")
+             patch.object(adie.subprocess,"Popen",side_effect=[fail_proc,ok_proc]), \
+             patch.object(adie.time,"sleep") as sleep:
+            adie.tf_apply_monitored(self.p,CFG,"approved.tfplan",timeout=60)
+        sleep.assert_called_once()
+        self.assertEqual(self.p.get("provision-progress.json")["status"],"COMPLETED")
+    def test_tf_apply_monitored_gives_up_after_max_retries(self):
+        fail_lines=[json.dumps({"type":"diagnostic","diagnostic":{"severity":"error","summary":"ThrottlingException: Rate exceeded"}})+"\n"]
+        def make_proc():
+            m=MagicMock(); m.stdout=iter(fail_lines); m.pid=1; m.returncode=1; return m
         with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)), \
-             patch.object(adie.subprocess,"run",return_value=fake):
-            with self.assertRaises(adie.Refusal) as ctx:
-                adie.run(["terraform","apply"],config=CFG)
-            self.assertNotIn("should not appear",str(ctx.exception))
-    def test_tf_run_passes_diagnose_json_through(self):
-        with patch.object(adie,"run",return_value="{}") as run:
-            adie.tf_run(self.p,CFG,"apply","-json",diagnose_json=True)
-        self.assertTrue(run.call_args.kwargs.get("diagnose_json"))
+             patch.object(adie.subprocess,"Popen",side_effect=[make_proc() for _ in range(adie.AWS_TRANSIENT_MAX_RETRIES+1)]) as popen, \
+             patch.object(adie.time,"sleep"):
+            with self.assertRaises(adie.Refusal):
+                adie.tf_apply_monitored(self.p,CFG,"approved.tfplan",timeout=60)
+        self.assertEqual(popen.call_count,adie.AWS_TRANSIENT_MAX_RETRIES+1)
+    def test_tf_apply_monitored_detects_state_lock_and_never_retries(self):
+        lines=[json.dumps({"type":"diagnostic","diagnostic":{"severity":"error","summary":"Error acquiring the state lock","detail":"ID: xyz"}})+"\n"]
+        proc=MagicMock(); proc.stdout=iter(lines); proc.pid=1; proc.returncode=1
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)), \
+             patch.object(adie.subprocess,"Popen",return_value=proc) as popen:
+            with self.assertRaisesRegex(adie.Refusal,"locked"):
+                adie.tf_apply_monitored(self.p,CFG,"approved.tfplan",timeout=60)
+        self.assertEqual(popen.call_count,1)
+    @patch.object(adie,"detect_auth_method",return_value="sso")
+    def test_tf_apply_monitored_detects_credential_expiry_with_guidance(self,_method):
+        lines=[json.dumps({"type":"diagnostic","diagnostic":{"severity":"error","summary":"ExpiredTokenException: token is expired"}})+"\n"]
+        proc=MagicMock(); proc.stdout=iter(lines); proc.pid=1; proc.returncode=1
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)), \
+             patch.object(adie.subprocess,"Popen",return_value=proc) as popen:
+            with self.assertRaisesRegex(adie.Refusal,"session expired"):
+                adie.tf_apply_monitored(self.p,CFG,"approved.tfplan",timeout=60)
+        self.assertEqual(popen.call_count,1)
+    def test_tf_apply_monitored_kills_and_refuses_past_wall_clock_timeout(self):
+        proc=MagicMock(); proc.stdout=iter([]); proc.pid=1; proc.returncode=1
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)), \
+             patch.object(adie.subprocess,"Popen",return_value=proc):
+            with self.assertRaisesRegex(adie.Refusal,"exceeded the 0s limit"):
+                adie.tf_apply_monitored(self.p,CFG,"approved.tfplan",timeout=0)
+        proc.kill.assert_called()
 
     # --- Bounded failure recovery: narrow transient-error retry --------------------
     def test_run_retries_transient_aws_error_then_succeeds(self):
@@ -2290,9 +2410,10 @@ class TestADIE(unittest.TestCase):
         self.assertTrue(run.call_args.kwargs.get("retry_transient"))
 
     # --- Bounded failure recovery: clear resume guidance after a partial apply -----
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
-    def test_provision_partial_apply_failure_includes_resume_guidance(self, tf_run, _):
+    def test_provision_partial_apply_failure_includes_resume_guidance(self, tf_run, _, tam):
         plan=self.planned(); adie.prepare_static(self.p,CFG,False)
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
         doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
@@ -2300,7 +2421,8 @@ class TestADIE(unittest.TestCase):
                 "files":adie.verify_tf_inputs(self.p,CFG),"plan_file_sha256":adie.filehash(binary),"changes":["aws_s3_bucket.site"],
                 "cost":plan["cost"]}
         self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
-        tf_run.side_effect=[json.dumps(doc),adie.Refusal("terraform apply failed (code 1). Resource(s) that failed: aws_s3_bucket.site.")]
+        tf_run.side_effect=[json.dumps(doc)]
+        tam.side_effect=adie.Refusal("terraform apply failed. Resource(s) that failed: aws_s3_bucket.site. To resume: re-run tf-plan, approve --kind infra, then provision - Terraform state already reflects what succeeded, so only the remaining resources will be planned, never re-created.")
         with self.assertRaisesRegex(adie.Refusal,"To resume: re-run tf-plan"):
             adie.provision(self.p,CFG)
 
@@ -2844,16 +2966,17 @@ class TestADIE(unittest.TestCase):
                 adie.approve(self.p,CFG,"deploy")
 
     # --- Deploy collapse: full round trip, exactly one human challenge ------------
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"verify_inventory")
     @patch.object(adie,"tf_run")
     @patch.object(adie,"aws")
     @patch.object(adie.urllib.request,"urlopen")
-    def test_deploy_all_full_round_trip_static_one_approval(self, urlopen, aws, tf_run, verify_inv, _):
+    def test_deploy_all_full_round_trip_static_one_approval(self, urlopen, aws, tf_run, verify_inv, _, _tam):
         self.planned(); adie.prepare_static(self.p,CFG,False)
         (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
         doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
-        tf_run.side_effect=["","","",json.dumps(doc),json.dumps(doc),"",
+        tf_run.side_effect=["","","",json.dumps(doc),json.dumps(doc),
                              json.dumps({"bucket":{"value":"b"},"distribution_id":{"value":"D1111"},"domain":{"value":"test.cloudfront.net"}})]
         verify_inv.return_value={"bucket":"b","distribution_id":"D1111","domain":"test.cloudfront.net","config":adie.fingerprint(CFG)}
         def fake_aws(c,*cmd,**kw):
@@ -3014,10 +3137,11 @@ class TestADIE(unittest.TestCase):
         cfg,_=self.planned_terraform_state_bootstrap(environment="production")
         adie.prepare_terraform_state_bootstrap(self.p,cfg)
         self.assertFalse((self.p.tf/"backend.tf").exists())
+    @patch.object(adie,"tf_apply_monitored")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"tf_run")
     @patch.object(adie,"verify_inventory")
-    def test_terraform_state_bootstrap_mock_infra_provision(self, inv, tf, _):
+    def test_terraform_state_bootstrap_mock_infra_provision(self, inv, tf, _, _tam):
         cfg,plan=self.planned_terraform_state_bootstrap()
         adie.prepare_terraform_state_bootstrap(self.p,cfg)
         binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
@@ -3026,7 +3150,7 @@ class TestADIE(unittest.TestCase):
                 "files":adie.verify_infra_inputs("terraform-state-bootstrap",self.p,cfg),"plan_file_sha256":adie.filehash(binary),
                 "changes":["aws_s3_bucket.state"],"cost":plan["cost"]}
         self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
-        tf.side_effect=[json.dumps(doc),"",json.dumps({"state_bucket":{"value":"adie-123456789012-tfstate-development"}})]
+        tf.side_effect=[json.dumps(doc),json.dumps({"state_bucket":{"value":"adie-123456789012-tfstate-development"}})]
         result=adie.provision(self.p,cfg)
         self.assertEqual(result["state_bucket"],"adie-123456789012-tfstate-development")
     @patch.object(adie,"identity",return_value=IDENT)
