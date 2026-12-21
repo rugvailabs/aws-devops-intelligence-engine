@@ -236,7 +236,8 @@ class TestADIE(unittest.TestCase):
         tf.side_effect=[json.dumps(doc),"",json.dumps({"bucket":{"value":"b"},"distribution_id":{"value":"D1111"},"domain":{"value":"test.cloudfront.net"}})]
         result=adie.provision(self.p,CFG)
         self.assertEqual(result["distribution_id"],"D1111")
-        self.assertEqual(tf.call_args_list[1].args[2:5],("apply","-input=false","-no-color"))
+        self.assertEqual(tf.call_args_list[1].args[2:6],("apply","-json","-input=false","-no-color"))
+        self.assertTrue(tf.call_args_list[1].kwargs.get("diagnose_json"))
         self.assertFalse(self.p.p("infra-approval.json").exists())
     def test_remote_backend_config(self):
         cfg=CFG|{"environment":"production","state_bucket":"example-state-bucket"}
@@ -818,7 +819,7 @@ class TestADIE(unittest.TestCase):
             adie.price_check(CFG,"s3",volume_type="Standard")
     def test_price_check_other_service_refused(self):
         with patch.object(adie,"identity",return_value=IDENT):
-            with self.assertRaisesRegex(adie.Refusal,"supports --service s3, ecs-fargate, rds, lambda or dynamodb"):
+            with self.assertRaisesRegex(adie.Refusal,"supports --service s3, ecs-fargate, rds, lambda, dynamodb, ec2 or ebs"):
                 adie.price_check(CFG,"eks")
     def test_price_check_unknown_region_refused(self):
         with patch.object(adie,"identity",return_value=IDENT):
@@ -826,8 +827,52 @@ class TestADIE(unittest.TestCase):
                 adie.price_check(CFG|{"region":"cn-north-1"},"s3",volume_type="Standard")
     def test_price_check_cli_registered(self):
         ns=adie.parser().parse_args(["price-check"])
-        self.assertEqual(ns.service,"s3"); self.assertEqual(ns.volume_type,"Standard")
+        self.assertEqual(ns.service,"s3"); self.assertIsNone(ns.volume_type)
         self.assertEqual(ns.resource,"vcpu"); self.assertEqual(ns.instance_class,"db.t4g.micro"); self.assertEqual(ns.engine,"postgres")
+        self.assertEqual(ns.instance_type,"t3.micro")
+
+    # --- GIndustries gaps #10/#11: EC2/EBS live pricing -----------------------------
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_price_check_ec2_instance(self, aws, _):
+        entry=json.dumps({"terms":{"OnDemand":{"SKU.TERM":{"priceDimensions":{"SKU.TERM.RATE":{
+            "unit":"Hrs","pricePerUnit":{"USD":"0.0104000000"},"description":"$0.0104 per On Demand Linux t3.micro Instance Hour"}}}}}})
+        aws.return_value={"PriceList":[entry]}
+        result=adie.price_check(CFG,"ec2",instance_type="t3.micro")
+        self.assertEqual(result["service"],"AmazonEC2"); self.assertEqual(result["prices"][0]["price_usd"],"0.0104000000")
+        filters=json.loads(aws.call_args.args[aws.call_args.args.index("--filters")+1])
+        self.assertIn({"Type":"TERM_MATCH","Field":"instanceType","Value":"t3.micro"},filters)
+        self.assertIn({"Type":"TERM_MATCH","Field":"operatingSystem","Value":"Linux"},filters)
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_price_check_ec2_defaults_instance_type(self, aws, _):
+        aws.return_value={"PriceList":[json.dumps({"terms":{"OnDemand":{"T":{"priceDimensions":{"R":{
+            "unit":"Hrs","pricePerUnit":{"USD":"0.0104000000"},"description":""}}}}}})]}
+        result=adie.price_check(CFG,"ec2")
+        self.assertEqual(result["instance_type"],"t3.micro")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_price_check_ebs_volume(self, aws, _):
+        entry=json.dumps({"terms":{"OnDemand":{"SKU.TERM":{"priceDimensions":{"SKU.TERM.RATE":{
+            "unit":"GB-Mo","pricePerUnit":{"USD":"0.0800000000"},"description":"$0.08 per GB-month of General Purpose SSD"}}}}}})
+        aws.return_value={"PriceList":[entry]}
+        result=adie.price_check(CFG,"ebs")
+        self.assertEqual(result["service"],"AmazonEC2"); self.assertEqual(result["prices"][0]["price_usd"],"0.0800000000")
+        filters=json.loads(aws.call_args.args[aws.call_args.args.index("--filters")+1])
+        self.assertIn({"Type":"TERM_MATCH","Field":"volumeType","Value":"General Purpose"},filters)
+        self.assertIn({"Type":"TERM_MATCH","Field":"servicecode","Value":"AmazonEC2"},filters)
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_price_check_ec2_no_match_refused(self, aws, _):
+        aws.return_value={"PriceList":[]}
+        with self.assertRaisesRegex(adie.Refusal,"No matching EC2 price"):
+            adie.price_check(CFG,"ec2")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_price_check_ebs_no_match_refused(self, aws, _):
+        aws.return_value={"PriceList":[]}
+        with self.assertRaisesRegex(adie.Refusal,"No matching EBS price"):
+            adie.price_check(CFG,"ebs")
     @patch.object(adie,"identity",return_value=IDENT)
     @patch.object(adie,"aws")
     def test_price_check_ecs_fargate_vcpu(self, aws, _):
@@ -1998,6 +2043,38 @@ class TestADIE(unittest.TestCase):
         with patch.object(adie.Path,"is_file",return_value=True):
             path,on_path=adie.locate_tool("terraform")
         self.assertFalse(on_path); self.assertIn("terraform",path.lower())
+
+    # --- GIndustries gap #12: resource-level detail on a terraform -json failure --
+    def test_run_diagnose_json_extracts_resource_and_error_summary(self):
+        stdout="\n".join([
+            json.dumps({"type":"diagnostic","diagnostic":{"severity":"error","summary":"Error creating S3 bucket: BucketAlreadyExists"}}),
+            json.dumps({"type":"apply_errored","hook":{"resource":{"addr":"aws_s3_bucket.site"}}}),
+        ])
+        fake=subprocess.CompletedProcess(args=["terraform"],returncode=1,stdout=stdout,stderr="")
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)), \
+             patch.object(adie.subprocess,"run",return_value=fake):
+            with self.assertRaisesRegex(adie.Refusal,"aws_s3_bucket.site"):
+                adie.run(["terraform","apply","-json"],config=CFG,diagnose_json=True)
+    def test_run_diagnose_json_redacts_secret_like_summary(self):
+        stdout=json.dumps({"type":"diagnostic","diagnostic":{"severity":"error","summary":"token AKIAABCDEFGHIJKLMNOP leaked"}})
+        fake=subprocess.CompletedProcess(args=["terraform"],returncode=1,stdout=stdout,stderr="")
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)), \
+             patch.object(adie.subprocess,"run",return_value=fake):
+            with self.assertRaises(adie.Refusal) as ctx:
+                adie.run(["terraform","apply","-json"],config=CFG,diagnose_json=True)
+            self.assertNotIn("AKIAABCDEFGHIJKLMNOP",str(ctx.exception))
+    def test_run_without_diagnose_json_stays_generic(self):
+        stdout=json.dumps({"type":"diagnostic","diagnostic":{"severity":"error","summary":"should not appear"}})
+        fake=subprocess.CompletedProcess(args=["terraform"],returncode=1,stdout=stdout,stderr="")
+        with patch.object(adie,"locate_tool",return_value=("/usr/bin/terraform",True)), \
+             patch.object(adie.subprocess,"run",return_value=fake):
+            with self.assertRaises(adie.Refusal) as ctx:
+                adie.run(["terraform","apply"],config=CFG)
+            self.assertNotIn("should not appear",str(ctx.exception))
+    def test_tf_run_passes_diagnose_json_through(self):
+        with patch.object(adie,"run",return_value="{}") as run:
+            adie.tf_run(self.p,CFG,"apply","-json",diagnose_json=True)
+        self.assertTrue(run.call_args.kwargs.get("diagnose_json"))
     def test_doctor_reports_hostname_and_home(self):
         result=adie.doctor()
         self.assertIn("hostname",result); self.assertIn("home",result)

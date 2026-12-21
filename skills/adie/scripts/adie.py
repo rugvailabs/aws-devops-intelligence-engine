@@ -485,7 +485,29 @@ def locate_tool(name):
             if Path(candidate).is_file(): return candidate, False
     return None, False
 
-def run(args, cwd=None, config=None, timeout=90):
+def _tf_json_failure_detail(stdout):
+    # GIndustries gap #12: a `-json` machine-readable run (currently only `terraform
+    # apply`) gets its stdout parsed for resource-level diagnostics on failure instead
+    # of being discarded outright. Terraform's own diagnostic summaries are deliberately
+    # general ("no specific details about values," per Terraform's own docs) - still
+    # scanned through the same secret-pattern check as everything else before being
+    # shown, never trusted blindly.
+    failed_resources, error_summaries = set(), set()
+    for line in stdout.splitlines():
+        try: msg = json.loads(line)
+        except ValueError: continue
+        if msg.get("type") == "apply_errored":
+            addr = ((msg.get("hook") or {}).get("resource") or {}).get("addr")
+            if addr: failed_resources.add(addr)
+        if msg.get("type") == "diagnostic" and (msg.get("diagnostic") or {}).get("severity") == "error":
+            summary = msg["diagnostic"].get("summary", "")
+            if summary and not PROTECTED.search(summary.encode("utf-8", "ignore")): error_summaries.add(summary)
+    detail = ""
+    if failed_resources: detail += " Resource(s) that failed: " + ", ".join(sorted(failed_resources)) + "."
+    if error_summaries: detail += " Error summary: " + " | ".join(sorted(error_summaries)) + "."
+    return detail
+
+def run(args, cwd=None, config=None, timeout=90, diagnose_json=False):
     tool, _ = locate_tool(args[0])
     require(tool, f"Missing tool: {args[0]}. Run doctor.")
     try:
@@ -493,7 +515,8 @@ def run(args, cwd=None, config=None, timeout=90):
     except subprocess.TimeoutExpired:
         raise Refusal(f"{args[0]} timed out; reconcile before retrying.")
     # Do not print raw stderr: it may contain credentials, tokens or customer data.
-    require(proc.returncode == 0, f"{args[0]} command failed (code {proc.returncode}). Review sanitized local diagnostics; do not retry blindly.")
+    detail = _tf_json_failure_detail(proc.stdout) if diagnose_json and proc.returncode != 0 else ""
+    require(proc.returncode == 0, f"{args[0]} command failed (code {proc.returncode}).{detail} Review sanitized local diagnostics; do not retry blindly.")
     return proc.stdout
 
 def aws(cfg, *args, timeout=90, json_result=True, region=None):
@@ -784,8 +807,8 @@ def template_files(pattern,tf):
     require(files.get("main.tf")==filehash(spec["template"]),"Template modified; require administrator review outside V1.")
     return files
 
-def tf_run(proj,cfg,*args,timeout=600):
-    return run(["terraform","-chdir="+str(proj.tf),*args],config=cfg,timeout=timeout)
+def tf_run(proj,cfg,*args,timeout=600,diagnose_json=False):
+    return run(["terraform","-chdir="+str(proj.tf),*args],config=cfg,timeout=timeout,diagnose_json=diagnose_json)
 
 def check_changes(doc,allowed_types=None):
     types=allowed_types if allowed_types is not None else set().union(*(spec["types"] for spec in PATTERNS.values()))
@@ -1146,7 +1169,7 @@ def provision(p,cfg):
     require(check_changes(json.loads(tf_run(p,cfg,"show","-json","approved.tfplan")),spec["types"])==r["changes"],"Plan review changed.")
     consume(p,"infra"); p.stage("PROVISIONING")
     try:
-        tf_run(p,cfg,"apply","-input=false","-no-color","approved.tfplan",timeout=2400)
+        tf_run(p,cfg,"apply","-json","-input=false","-no-color","approved.tfplan",timeout=2400,diagnose_json=True)
         o=json.loads(tf_run(p,cfg,"output","-json"))
         inv={"config":fingerprint(cfg),**{k:o[k]["value"] for k in spec["outputs"]}}
         p.save("inventory.json",inv); verify_inventory(p,cfg); p.stage("PROVISIONED")
@@ -1890,12 +1913,16 @@ def _pricing_entries(raw,unit):
 
 def price_check(cfg,service,**opts):
     identity(cfg)
-    require(service in ("s3","ecs-fargate","rds","lambda","dynamodb"),
-            "V1 live price lookup supports --service s3, ecs-fargate, rds, lambda or dynamodb.")
+    # GIndustries gaps #10/#11: ec2/ebs were simply absent from this list, so
+    # `price-check --service ec2` hit this same generic "not supported" refusal every
+    # time - read by a frustrated user as "legitimate pricing evidence rejected," even
+    # though the real gap was that EC2/EBS lookups were never implemented at all.
+    require(service in ("s3","ecs-fargate","rds","lambda","dynamodb","ec2","ebs"),
+            "V1 live price lookup supports --service s3, ecs-fargate, rds, lambda, dynamodb, ec2 or ebs.")
     location=PRICING_LOCATIONS.get(cfg["region"])
     require(location,"No verified Pricing API location name for this region; use https://calculator.aws/ instead.")
     if service=="s3":
-        volume_type=opts.get("volume_type","Standard")
+        volume_type=opts.get("volume_type") or "Standard"
         filters=[{"Type":"TERM_MATCH","Field":"servicecode","Value":"AmazonS3"},
                   {"Type":"TERM_MATCH","Field":"location","Value":location},
                   {"Type":"TERM_MATCH","Field":"storageClass","Value":"General Purpose"},
@@ -1946,6 +1973,33 @@ def price_check(cfg,service,**opts):
         found=_pricing_entries(raw,unit)
         require(bool(found),"No matching DynamoDB price found for this region/resource/capacity-mode; use https://calculator.aws/ instead.")
         return {"service":"AmazonDynamoDB","resource":resource,"capacity_mode":capacity_mode,"region":cfg["region"],"location":location,"prices":found,"warning":PRICE_WARNING}
+    if service=="ec2":
+        # GIndustries gap #10: EC2 on-demand instance pricing. EBS pricing (below) is
+        # also under servicecode AmazonEC2, not a separate AmazonEBS service - confirmed
+        # via AWS's own Price List API examples, not assumed. Linux/shared-tenancy/no
+        # pre-installed-software/on-demand-"used" capacity matches what the ec2 pattern's
+        # own Terraform module actually provisions - no spot, no reserved, no BYOL.
+        instance_type=opts.get("instance_type") or "t3.micro"
+        filters=[{"Type":"TERM_MATCH","Field":"servicecode","Value":"AmazonEC2"},
+                  {"Type":"TERM_MATCH","Field":"location","Value":location},
+                  {"Type":"TERM_MATCH","Field":"instanceType","Value":instance_type},
+                  {"Type":"TERM_MATCH","Field":"operatingSystem","Value":"Linux"},
+                  {"Type":"TERM_MATCH","Field":"tenancy","Value":"Shared"},
+                  {"Type":"TERM_MATCH","Field":"preInstalledSw","Value":"NA"},
+                  {"Type":"TERM_MATCH","Field":"capacitystatus","Value":"Used"}]
+        raw=aws(cfg,"pricing","get-products","--service-code","AmazonEC2","--filters",json.dumps(filters),"--format-version","aws_v1","--max-results","20",region="us-east-1",timeout=60)
+        found=_pricing_entries(raw,"Hrs")
+        require(bool(found),"No matching EC2 price found for this instance type/region; use https://calculator.aws/ instead.")
+        return {"service":"AmazonEC2","instance_type":instance_type,"region":cfg["region"],"location":location,"prices":found,"warning":PRICE_WARNING}
+    if service=="ebs":
+        volume_type=opts.get("volume_type") or "General Purpose"
+        filters=[{"Type":"TERM_MATCH","Field":"servicecode","Value":"AmazonEC2"},
+                  {"Type":"TERM_MATCH","Field":"location","Value":location},
+                  {"Type":"TERM_MATCH","Field":"volumeType","Value":volume_type}]
+        raw=aws(cfg,"pricing","get-products","--service-code","AmazonEC2","--filters",json.dumps(filters),"--format-version","aws_v1","--max-results","20",region="us-east-1",timeout=60)
+        found=_pricing_entries(raw,"GB-Mo")
+        require(bool(found),"No matching EBS price found for this volume type/region; use https://calculator.aws/ instead.")
+        return {"service":"AmazonEC2","resource":"ebs","volume_type":volume_type,"region":cfg["region"],"location":location,"prices":found,"warning":PRICE_WARNING}
     instance_class=opts.get("instance_class","db.t4g.micro"); engine=opts.get("engine","postgres")
     engine_name=RDS_ENGINE_NAMES.get(engine)
     require(engine_name,"--engine must be one of: "+", ".join(RDS_ENGINE_NAMES))
@@ -2145,9 +2199,9 @@ def parser():
     x=sub.add_parser("github-template"); x.add_argument("--role",required=True); x.add_argument("--artifact",required=True)
     x=sub.add_parser("prepare-github-pr"); x.add_argument("--role",required=True); x.add_argument("--artifact",required=True)
     sub.add_parser("github-pr")
-    x=sub.add_parser("price-check"); x.add_argument("--service",default="s3"); x.add_argument("--volume-type",default="Standard")
+    x=sub.add_parser("price-check"); x.add_argument("--service",default="s3"); x.add_argument("--volume-type",default=None)
     x.add_argument("--resource",default="vcpu"); x.add_argument("--instance-class",default="db.t4g.micro"); x.add_argument("--engine",default="postgres")
-    x.add_argument("--architecture",default="x86_64"); x.add_argument("--capacity-mode",default="on-demand")
+    x.add_argument("--architecture",default="x86_64"); x.add_argument("--capacity-mode",default="on-demand"); x.add_argument("--instance-type",default="t3.micro")
     x=sub.add_parser("compare"); x.add_argument("--target",required=True)
     x=sub.add_parser("check-credentials"); x.add_argument("--profile",required=True)
     return pa
@@ -2251,7 +2305,7 @@ def main(argv=None):
             elif a.cmd=="rollback":
                 with p.lock(): result=rollback(p,c)
             elif a.cmd=="github-check": result=github_check(p,c)
-            elif a.cmd=="price-check": result=price_check(c,a.service,volume_type=a.volume_type,resource=a.resource,instance_class=a.instance_class,engine=a.engine,architecture=a.architecture,capacity_mode=a.capacity_mode)
+            elif a.cmd=="price-check": result=price_check(c,a.service,volume_type=a.volume_type,resource=a.resource,instance_class=a.instance_class,engine=a.engine,architecture=a.architecture,capacity_mode=a.capacity_mode,instance_type=a.instance_type)
             elif a.cmd=="compare": result=compare_environments(p,a.target)
             elif a.cmd=="github-template":
                 with p.lock(): result=github_template(p,c,a)
