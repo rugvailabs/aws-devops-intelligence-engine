@@ -21,7 +21,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc5"
+VERSION = "2.0.0-rc6"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -446,19 +446,41 @@ def preflight_permissions(cfg, pattern):
         # boundary) - never turn "preflight now also runs for plain profiles" into a new
         # blocker for every plain-profile project that lacks this one meta-permission.
         # A real permission gap in the simulated actions themselves still fails closed below.
-        return {"pattern": pattern, "checked_actions": actions, "result": "SKIPPED_UNAVAILABLE",
-                "note": "Could not run the permission simulation itself (this identity may lack iam:SimulatePrincipalPolicy). "
-                        "This does not confirm permissions are sufficient - only that this check could not run."}
+        # Real-world gap: this used to leave the employee with no path forward beyond
+        # being told to "ask whoever manages this account" - now proactively discovers
+        # an already-approved company role (self-service, no admin needed) or prepares
+        # the exact admin request, right at the point someone would otherwise be tempted
+        # to hand-edit an IAM policy.
+        note = ("Could not run the permission simulation itself (this identity may lack iam:SimulatePrincipalPolicy). "
+                "This does not confirm permissions are sufficient - only that this check could not run.")
+        if not cfg.get("company_role_arn"):
+            discovered = discover_company_role(cfg)
+            if discovered:
+                note += f" A company deployment role already exists ({discovered}) - run `update --company-role-arn {discovered}` yourself to use it, no administrator action needed."
+            else:
+                note += f" If deployment then fails on a permission error, ask your administrator to run: {company_bootstrap_request(cfg, pattern)}"
+        return {"pattern": pattern, "checked_actions": actions, "result": "SKIPPED_UNAVAILABLE", "note": note}
     denied = sorted({r["EvalActionName"] for r in result.get("EvaluationResults", []) if r.get("EvalDecision") != "allowed"})
     # GIndustries gaps #4/#5: this used to only run when company_role_arn was set, so a
     # plain-profile project (the common case before company-bootstrap is adopted) got
     # zero pre-apply permission checking - a missing or misscoped manually-attached IAM
     # policy only ever surfaced as a partial `terraform apply` failure. Now runs for any
     # identity; the guidance differs because the fix differs (a boundary vs. a policy).
-    guidance = ("the deployment role's boundary may not cover this pattern yet" if cfg.get("company_role_arn") else
-                "the AWS identity's own attached/inline IAM policy is missing these - ask whoever manages this AWS account to grant them, matching this project's resource-naming convention (adie-{account_id}-{name}-{environment})")
-    require(not denied, f"Preflight refused: missing permission(s) for pattern {pattern!r}: {denied}. "
-                        f"Contact your administrator - {guidance}.")
+    if denied:
+        # Real-world gap: "contact your administrator" with no concrete next step led to
+        # someone hand-editing an IAM policy JSON directly instead of using company-
+        # bootstrap, which already existed. Never auto-applied - an administrator still
+        # has to run the prepared command themselves, through the unchanged, fully-gated
+        # pipeline; an employee is never the one touching an IAM policy.
+        if cfg.get("company_role_arn"):
+            guidance = f"the deployment role's boundary may not cover this pattern yet - ask your administrator to run: {company_bootstrap_request(cfg, pattern)}"
+        else:
+            discovered = discover_company_role(cfg)
+            if discovered:
+                guidance = f"a company deployment role already exists ({discovered}) - run `update --company-role-arn {discovered}` yourself to use it instead of this identity's own permissions, no administrator action needed"
+            else:
+                guidance = f"the AWS identity's own attached/inline IAM policy is missing these - ask your administrator to run: {company_bootstrap_request(cfg, pattern)}"
+        raise Refusal(f"Preflight refused: missing permission(s) for pattern {pattern!r}: {denied}. Contact your administrator - {guidance}.")
     return {"pattern": pattern, "checked_actions": actions, "result": "ALLOWED"}
 
 def trusted_principal_arn_list(value):
@@ -481,6 +503,38 @@ def derive_boundary_actions(pattern_names):
     # silently drift from PATTERN_REQUIRED_ACTIONS as patterns are added or change.
     actions = set().union(*(PATTERN_REQUIRED_ACTIONS.get(n, []) for n in pattern_names)) | {"sts:GetCallerIdentity", "iam:SimulatePrincipalPolicy"}
     return sorted(actions)
+
+def discover_company_role(cfg):
+    # Real-world gap: company-bootstrap already existed, but an employee had to be
+    # handed its role ARN out-of-band by an administrator, with no way to discover it
+    # themselves - the exact gap that led to someone manually hand-editing an IAM
+    # policy instead of using the already-built, already-reviewed mechanism.
+    # Deterministic naming convention (never hand-typed - see company-bootstrap's own
+    # resource_name), one read-only iam:GetRole call. Best-effort: returns None on any
+    # failure, including an identity that can't even call iam:GetRole on itself - that's
+    # itself informative (surfaced separately by preflight), not a reason to raise here.
+    try:
+        name = f"adie-{cfg['account_id']}-company-bootstrap-{cfg['environment']}"
+        role = aws(cfg, "iam", "get-role", "--role-name", name).get("Role", {})
+        arn = role.get("Arn", "")
+        return arn if COMPANY_ROLE_ARN.fullmatch(arn) else None
+    except (Refusal, ValueError, KeyError, AttributeError):
+        return None
+
+def company_bootstrap_request(cfg, pattern):
+    # Orchestrates only the RECONCILIATION REQUEST, never the fix itself - mandatory
+    # administrator authorization is never bypassed. Prepares the exact command an
+    # administrator runs themselves, through the unchanged, fully-gated company-
+    # bootstrap pipeline (prepare-company-bootstrap -> tf-plan -> approve --kind infra
+    # -> provision). An employee never edits an IAM policy by hand.
+    ident = identity(cfg)
+    arn = ident["arn"]
+    if PRINCIPAL_ARN.fullmatch(arn):
+        return f"prepare-company-bootstrap --trusted-principal-arns {arn} --patterns {pattern}"
+    return (f"this identity's caller ARN ({arn}) is an assumed-role session, not the underlying "
+            f"IAM role/user ARN company-bootstrap needs as --trusted-principal-arns (often an IAM "
+            f"Identity Center permission set's generated role) - have them supply that underlying "
+            f"role ARN, then run prepare-company-bootstrap with it and --patterns {pattern}")
 
 def prepare_company_bootstrap(p, cfg, trusted_principal_arns, patterns):
     arns = trusted_principal_arn_list(trusted_principal_arns)
@@ -1996,6 +2050,16 @@ def init(p,a):
     if ".adie/" not in old.splitlines(): ig.write_text(old.rstrip()+"\n.adie/\n",encoding="utf-8")
     p.dir.mkdir(mode=0o700,exist_ok=True); p.save("project.json",c); p.stage("INITIALIZED")
     result=dict(c)
+    # Real-world gap: company-bootstrap already existed, but an employee had to be
+    # handed its role ARN out-of-band by an administrator, with no way to discover it
+    # themselves - the exact gap that led to someone hand-editing an IAM policy instead.
+    # Auto-adopt an already-admin-approved role the instant it's discoverable; never
+    # overrides an explicitly-supplied --company-role-arn.
+    if not c["company_role_arn"]:
+        discovered=discover_company_role(c)
+        if discovered:
+            c=validate_config({**c,"company_role_arn":discovered}); p.save("project.json",c)
+            result=dict(c); result["discovered_company_role"]=True
     # GIndustries gap #9: a profile's own configured default region silently differing
     # from --region caused a region conflict discovered only later. Not fatal - one
     # profile legitimately spans multiple regions/projects - but surfaced immediately

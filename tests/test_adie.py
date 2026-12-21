@@ -2543,6 +2543,55 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(c["company_role_arn"],"arn:aws:iam::123456789012:role/adie-deploy-development")
         self.assertEqual(p2.get("project.json")["company_role_arn"],a.company_role_arn)
 
+    # --- Real-world gap: automatic company-role discovery + reconciliation request --
+    @patch.object(adie,"aws")
+    def test_discover_company_role_finds_existing_role(self,aws):
+        arn="arn:aws:iam::123456789012:role/adie-123456789012-company-bootstrap-development"
+        aws.return_value={"Role":{"Arn":arn}}
+        self.assertEqual(adie.discover_company_role(CFG),arn)
+        call=aws.call_args.args
+        self.assertEqual(call[:3],(CFG,"iam","get-role"))
+        self.assertIn("adie-123456789012-company-bootstrap-development",call)
+    @patch.object(adie,"aws",side_effect=adie.Refusal("aws command failed (code 254)."))
+    def test_discover_company_role_none_when_call_refused(self,_aws):
+        self.assertIsNone(adie.discover_company_role(CFG))
+    @patch.object(adie,"aws",return_value={})
+    def test_discover_company_role_none_when_no_role(self,_aws):
+        self.assertIsNone(adie.discover_company_role(CFG))
+    @patch.object(adie,"identity",return_value=IDENT)
+    def test_company_bootstrap_request_with_plain_role_arn(self,_):
+        ident={"account_id":CFG["account_id"],"profile":CFG["profile"],"region":CFG["region"],
+               "arn":"arn:aws:iam::123456789012:role/Deployers"}
+        with patch.object(adie,"identity",return_value=ident):
+            cmd=adie.company_bootstrap_request(CFG,"ec2")
+        self.assertIn("prepare-company-bootstrap",cmd); self.assertIn("arn:aws:iam::123456789012:role/Deployers",cmd); self.assertIn("ec2",cmd)
+    def test_company_bootstrap_request_explains_assumed_role_session(self):
+        ident={"account_id":CFG["account_id"],"profile":CFG["profile"],"region":CFG["region"],
+               "arn":"arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Dev/jane"}
+        with patch.object(adie,"identity",return_value=ident):
+            msg=adie.company_bootstrap_request(CFG,"ec2")
+        self.assertIn("assumed-role session",msg); self.assertIn("underlying",msg)
+        self.assertNotIn("prepare-company-bootstrap --trusted-principal-arns arn:aws:sts:",msg)
+    def test_init_auto_discovers_company_role_when_not_supplied(self):
+        root2=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,root2,ignore_errors=True)
+        p2=adie.Project(root2)
+        a=argparse.Namespace(name="demo",account="123456789012",profile="sandbox",region="ap-south-1",repository="example/demo",
+                              environment="development",mode="new",budget=30,state_bucket="",company_role_arn="")
+        arn="arn:aws:iam::123456789012:role/adie-123456789012-company-bootstrap-development"
+        with patch.object(adie,"aws",return_value={"Role":{"Arn":arn}}), patch.object(adie,"run",return_value=""):
+            c=adie.init(p2,a)
+        self.assertEqual(c["company_role_arn"],arn); self.assertTrue(c["discovered_company_role"])
+        self.assertEqual(p2.get("project.json")["company_role_arn"],arn)
+    def test_init_never_overrides_explicit_company_role_arn_with_discovery(self):
+        root2=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,root2,ignore_errors=True)
+        p2=adie.Project(root2)
+        explicit="arn:aws:iam::123456789012:role/adie-deploy-development"
+        a=argparse.Namespace(name="demo",account="123456789012",profile="sandbox",region="ap-south-1",repository="example/demo",
+                              environment="development",mode="new",budget=30,state_bucket="",company_role_arn=explicit)
+        with patch.object(adie,"aws") as aws:
+            c=adie.init(p2,a)
+        self.assertEqual(c["company_role_arn"],explicit); aws.assert_not_called()
+
     # --- GIndustries gap #2: automatic project-name normalization ------------------
     def test_normalize_slug_lowercases_and_collapses(self):
         self.assertEqual(adie.normalize_slug("My App!"),"my-app")
@@ -2637,6 +2686,44 @@ class TestADIE(unittest.TestCase):
         result=adie.preflight_permissions(CFG,"mongodb-atlas")
         self.assertEqual(result["result"],"SKIPPED_NOT_APPLICABLE")
         aws.assert_not_called()
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"discover_company_role",return_value="arn:aws:iam::123456789012:role/adie-123456789012-company-bootstrap-development")
+    @patch.object(adie,"aws")
+    def test_preflight_denied_path_offers_self_service_when_role_discoverable(self, aws, _discover, _ident):
+        actions=adie.PATTERN_REQUIRED_ACTIONS["dynamodb"]
+        aws.return_value={"EvaluationResults":[{"EvalActionName":a,"EvalDecision":"explicitDeny"} for a in actions]}
+        with self.assertRaisesRegex(adie.Refusal,"update --company-role-arn"):
+            adie.preflight_permissions(CFG,"dynamodb")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"discover_company_role",return_value=None)
+    @patch.object(adie,"aws")
+    def test_preflight_denied_path_offers_admin_request_when_no_role_discoverable(self, aws, _discover, _ident):
+        actions=adie.PATTERN_REQUIRED_ACTIONS["dynamodb"]
+        aws.return_value={"EvaluationResults":[{"EvalActionName":a,"EvalDecision":"explicitDeny"} for a in actions]}
+        with self.assertRaisesRegex(adie.Refusal,"prepare-company-bootstrap"):
+            adie.preflight_permissions(CFG,"dynamodb")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_preflight_denied_path_with_company_role_suggests_boundary_expansion(self, aws, _ident):
+        actions=adie.PATTERN_REQUIRED_ACTIONS["dynamodb"]
+        aws.return_value={"EvaluationResults":[{"EvalActionName":a,"EvalDecision":"explicitDeny"} for a in actions]}
+        with self.assertRaisesRegex(adie.Refusal,"prepare-company-bootstrap"):
+            adie.preflight_permissions(self.CC,"dynamodb")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"discover_company_role",return_value="arn:aws:iam::123456789012:role/adie-123456789012-company-bootstrap-development")
+    @patch.object(adie,"aws",side_effect=adie.Refusal("aws command failed (code 254)."))
+    def test_preflight_skipped_unavailable_offers_self_service_when_role_discoverable(self, _aws, _discover, _ident):
+        result=adie.preflight_permissions(CFG,"dynamodb")
+        self.assertEqual(result["result"],"SKIPPED_UNAVAILABLE")
+        self.assertIn("update --company-role-arn",result["note"])
+    @patch.object(adie,"discover_company_role",return_value=None)
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"aws")
+    def test_preflight_skipped_unavailable_offers_admin_request_when_no_role_discoverable(self, aws, _ident, _discover):
+        aws.side_effect=adie.Refusal("aws command failed (code 254).")
+        result=adie.preflight_permissions(CFG,"dynamodb")
+        self.assertEqual(result["result"],"SKIPPED_UNAVAILABLE")
+        self.assertIn("prepare-company-bootstrap",result["note"])
 
     # --- Permission preflight wiring: GIndustries #4/#5 - now runs for every identity,
     # not just company-role ones, so a plain-profile project's manually-attached IAM
