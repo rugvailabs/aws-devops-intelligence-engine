@@ -4091,4 +4091,148 @@ class TestADIE(unittest.TestCase):
     def test_remove_mongodb_atlas_credentials_cli_registered(self):
         ns=adie.parser().parse_args(["remove-mongodb-atlas-credentials"])
         self.assertEqual(ns.cmd,"remove-mongodb-atlas-credentials")
+
+    # --- Secure setup wizard: masked interactive input, never through the agent ----
+    @patch.object(adie.getpass,"getpass",return_value="typed-secret-value")
+    def test_masked_prompt_returns_typed_value(self,getpass):
+        self.assertEqual(adie._masked_prompt("A label"),"typed-secret-value")
+        self.assertIn("input hidden",getpass.call_args.args[0])
+        self.assertIn("never sent to your agent",getpass.call_args.args[0])
+    @patch.object(adie.getpass,"getpass",return_value="")
+    def test_masked_prompt_refuses_empty_input(self,_getpass):
+        with self.assertRaisesRegex(adie.Refusal,"No value entered"):
+            adie._masked_prompt("A label")
+    @patch.object(adie.getpass,"getpass",side_effect=["pub-typed","priv-typed"])
+    @patch.object(adie,"store_secret")
+    def test_set_mongodb_atlas_credentials_prompts_interactively_when_no_file_given(self,store,getpass):
+        with patch.object(adie,"_keychain_backend",return_value="macos-keychain"):
+            result=adie.set_mongodb_atlas_credentials(self.p,CFG,"")
+        self.assertEqual(result["status"],"stored"); self.assertEqual(getpass.call_count,2)
+        self.assertEqual(store.call_args_list[0].args[2:],("mongodb_atlas_public_key","pub-typed"))
+        self.assertEqual(store.call_args_list[1].args[2:],("mongodb_atlas_private_key","priv-typed"))
+    @patch.object(adie.getpass,"getpass",side_effect=["pub-typed","supersecretatlasvalue"])
+    def test_set_mongodb_atlas_credentials_interactive_value_never_echoed(self,_getpass):
+        with patch.object(adie,"_keychain_backend",return_value="macos-keychain"), patch.object(adie,"run"):
+            result=adie.set_mongodb_atlas_credentials(self.p,CFG,"")
+        self.assertNotIn("supersecretatlasvalue",str(result))
+
+    # --- Secure setup wizard: generic set-secret/remove-secret, any single value ---
+    @patch.object(adie,"store_secret")
+    def test_set_secret_stores_value_from_file(self,store):
+        f=self.root/"value.txt"; f.write_text("a-generic-secret\n",encoding="utf-8")
+        with patch.object(adie,"_keychain_backend",return_value="macos-keychain"):
+            result=adie.set_secret(self.p,CFG,"my_api_key",str(f))
+        self.assertEqual(result,{"status":"stored","name":"my_api_key","backend":"macos-keychain"})
+        store.assert_called_once_with(self.p,CFG,"my_api_key","a-generic-secret")
+    @patch.object(adie.getpass,"getpass",return_value="typed-generic-secret")
+    @patch.object(adie,"store_secret")
+    def test_set_secret_prompts_interactively_when_no_file_given(self,store,getpass):
+        adie.set_secret(self.p,CFG,"my_api_key","")
+        store.assert_called_once_with(self.p,CFG,"my_api_key","typed-generic-secret")
+    def test_set_secret_refuses_missing_file(self):
+        with self.assertRaisesRegex(adie.Refusal,"existing, non-symlink file"):
+            adie.set_secret(self.p,CFG,"my_api_key",str(self.root/"nope.txt"))
+    def test_set_secret_refuses_invalid_name(self):
+        with self.assertRaisesRegex(adie.Refusal,"Invalid secret name"):
+            adie.set_secret(self.p,CFG,"not a valid name!","")
+    @patch.object(adie,"delete_secret")
+    def test_remove_secret_deletes_by_name(self,delete):
+        result=adie.remove_secret(self.p,CFG,"my_api_key")
+        self.assertEqual(result,{"status":"removed","name":"my_api_key"})
+        delete.assert_called_once_with(self.p,CFG,"my_api_key")
+    def test_set_secret_cli_registered(self):
+        ns=adie.parser().parse_args(["set-secret","--name","my_api_key","--credentials-file","x.txt"])
+        self.assertEqual(ns.cmd,"set-secret"); self.assertEqual(ns.name,"my_api_key"); self.assertEqual(ns.credentials_file,"x.txt")
+        ns2=adie.parser().parse_args(["set-secret","--name","my_api_key"])
+        self.assertEqual(ns2.credentials_file,"")
+    def test_remove_secret_cli_registered(self):
+        ns=adie.parser().parse_args(["remove-secret","--name","my_api_key"])
+        self.assertEqual(ns.cmd,"remove-secret"); self.assertEqual(ns.name,"my_api_key")
+    def test_set_mongodb_atlas_credentials_cli_allows_omitted_credentials_file(self):
+        ns=adie.parser().parse_args(["set-mongodb-atlas-credentials"])
+        self.assertEqual(ns.credentials_file,"")
+
+    # --- Secure setup wizard: credential rotation, distinguishable in the audit log ---
+    @patch.object(adie,"_keychain_backend",return_value="macos-keychain")
+    @patch.object(adie,"run")
+    def test_store_secret_logs_stored_on_first_write(self,_run,_backend):
+        with patch.object(adie,"retrieve_secret",return_value=None):
+            adie.store_secret(self.p,CFG,"my_api_key","value-1")
+        events=[e["event"] for e in adie.read_jsonl(self.p.p("audit.jsonl"))]
+        self.assertEqual(events,["SECRET_STORED"])
+    @patch.object(adie,"_keychain_backend",return_value="macos-keychain")
+    @patch.object(adie,"run")
+    def test_store_secret_logs_rotated_when_value_already_existed(self,run,_backend):
+        with patch.object(adie,"retrieve_secret",return_value="value-1"):
+            adie.store_secret(self.p,CFG,"my_api_key","value-2")
+        events=[e["event"] for e in adie.read_jsonl(self.p.p("audit.jsonl"))]
+        self.assertEqual(events,["SECRET_ROTATED"])
+    def test_store_secret_retrieve_secret_rotate_round_trip_live(self):
+        # Real rotation against whatever backend this platform actually provides (same
+        # live-verification convention as the earlier round-trip test) - overwrites a
+        # value that was already stored, confirming the read-only file guard (Windows)
+        # doesn't block a legitimate rotation.
+        if adie._keychain_backend() is None: self.skipTest("no OS credential store available on this platform")
+        adie.store_secret(self.p,CFG,"rotation_test_key","original-value")
+        self.addCleanup(adie.delete_secret,self.p,CFG,"rotation_test_key")
+        adie.store_secret(self.p,CFG,"rotation_test_key","rotated-value")
+        self.assertEqual(adie.retrieve_secret(self.p,CFG,"rotation_test_key"),"rotated-value")
+        events=[e["event"] for e in adie.read_jsonl(self.p.p("audit.jsonl")) if e.get("name")=="rotation_test_key"]
+        self.assertEqual(events,["SECRET_STORED","SECRET_ROTATED"])
+
+    # --- Secure setup wizard: fail fast and clearly, not deep inside terraform -------
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_infra_inputs",return_value={})
+    def test_prepare_tf_plan_refuses_clearly_when_mongodb_atlas_credentials_missing(self,_vii,_ident):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="mongodb-atlas"))
+        self.p.save("plan.json",plan)
+        with patch.dict(os.environ,{},clear=False):
+            os.environ.pop("MONGODB_ATLAS_PUBLIC_KEY",None)
+            with self.assertRaisesRegex(adie.Refusal,"set-mongodb-atlas-credentials"):
+                adie.prepare_tf_plan(self.p,CFG)
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_infra_inputs",return_value={})
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"preflight_permissions",return_value={"result":"ALLOWED"})
+    @patch.object(adie,"verify_state_bucket")
+    @patch.object(adie,"_refuse_if_resources_not_confirmed_absent",return_value=None)
+    def test_prepare_tf_plan_proceeds_when_mongodb_atlas_credentials_present_in_cfg(self,_refuse,_vsb,_pf,tf_run,_vii,_ident):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="mongodb-atlas"))
+        self.p.save("plan.json",plan)
+        self.p.tf.mkdir(parents=True); (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"mongodbatlas_project","address":"mongodbatlas_project.app","change":{"actions":["create"]}}]}
+        tf_run.side_effect=["","","",json.dumps(doc)]
+        cfg={**CFG,"_mongodb_atlas_public_key":"pub-1","_mongodb_atlas_private_key":"priv-1"}
+        result=adie.prepare_tf_plan(self.p,cfg)
+        self.assertEqual(result["review"]["changes"],["mongodbatlas_project.app"])
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_infra_inputs",return_value={})
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"preflight_permissions",return_value={"result":"ALLOWED"})
+    @patch.object(adie,"verify_state_bucket")
+    @patch.object(adie,"_refuse_if_resources_not_confirmed_absent",return_value=None)
+    def test_prepare_tf_plan_proceeds_when_mongodb_atlas_credentials_present_in_ambient_env(self,_refuse,_vsb,_pf,tf_run,_vii,_ident):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="mongodb-atlas"))
+        self.p.save("plan.json",plan)
+        self.p.tf.mkdir(parents=True); (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"mongodbatlas_project","address":"mongodbatlas_project.app","change":{"actions":["create"]}}]}
+        tf_run.side_effect=["","","",json.dumps(doc)]
+        with patch.dict(os.environ,{"MONGODB_ATLAS_PUBLIC_KEY":"pub-env"}):
+            result=adie.prepare_tf_plan(self.p,CFG)
+        self.assertEqual(result["review"]["changes"],["mongodbatlas_project.app"])
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_infra_inputs",return_value={})
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"preflight_permissions",return_value={"result":"ALLOWED"})
+    @patch.object(adie,"verify_state_bucket")
+    def test_prepare_tf_plan_never_checks_credentials_for_other_patterns(self,_vsb,_pf,tf_run,_vii,_ident):
+        self.planned()
+        self.p.tf.mkdir(parents=True); (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
+        tf_run.side_effect=["","","",json.dumps(doc)]
+        with patch.object(adie,"_refuse_if_resources_not_confirmed_absent",return_value=None), \
+             patch.dict(os.environ,{},clear=False):
+            os.environ.pop("MONGODB_ATLAS_PUBLIC_KEY",None)
+            result=adie.prepare_tf_plan(self.p,CFG)  # must not refuse - static doesn't need Atlas creds
+        self.assertEqual(result["review"]["changes"],["aws_s3_bucket.site"])
 if __name__=="__main__": unittest.main()

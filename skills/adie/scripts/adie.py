@@ -5,6 +5,7 @@ import argparse
 import csv
 from contextlib import contextmanager
 import datetime as dt
+import getpass
 import hashlib
 import io
 import json
@@ -24,7 +25,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc17"
+VERSION = "2.0.0-rc18"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -698,20 +699,39 @@ def maybe_inject_mongodb_atlas_credentials(p, cfg):
     if not (pub and priv): return cfg
     return {**cfg, "_mongodb_atlas_public_key": pub, "_mongodb_atlas_private_key": priv}
 
+def _masked_prompt(label):
+    # Masked, interactive, local-only input - the same human-only boundary as
+    # approve()'s typed challenge or `aws sso login`'s browser step: this must run in
+    # the employee's own terminal session. getpass disables terminal echo (nothing is
+    # displayed as it's typed) and never touches the agent's conversation at all - the
+    # value exists only in this local process's memory, then inside store_secret's
+    # encrypt/store call. Employees must never paste a secret into chat with their
+    # agent; this is the alternative that makes that unnecessary.
+    value = getpass.getpass(f"{label} (input hidden - never sent to your agent): ")
+    require(bool(value), f"No value entered for {label}.")
+    return value
+
 def set_mongodb_atlas_credentials(p, cfg, credentials_file):
     # Mirrors the ECS pattern's own --secrets-file convention (_parse_secrets_file):
     # the secret value is read from a file the employee controls, never typed as a
-    # literal CLI argument (visible in process listings/shell history).
-    path = Path(credentials_file)
-    require(path.is_file() and not path.is_symlink(), "--credentials-file must be an existing, non-symlink file.")
-    try: doc = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError: raise Refusal("--credentials-file does not contain valid JSON.")
-    require(isinstance(doc, dict) and set(doc) == {"public_key", "private_key"},
-            "--credentials-file must be a JSON object with exactly 'public_key' and 'private_key'.")
-    for k in ("public_key", "private_key"):
-        require(isinstance(doc[k], str) and 1 <= len(doc[k]) <= 256, f"{k} must be a non-empty string under 256 characters.")
-    store_secret(p, cfg, "mongodb_atlas_public_key", doc["public_key"])
-    store_secret(p, cfg, "mongodb_atlas_private_key", doc["private_key"])
+    # literal CLI argument (visible in process listings/shell history). When no file is
+    # given, prompts interactively instead (masked, local-only - see _masked_prompt) -
+    # lower-friction than requiring a JSON file for a one-time setup step.
+    if credentials_file:
+        path = Path(credentials_file)
+        require(path.is_file() and not path.is_symlink(), "--credentials-file must be an existing, non-symlink file.")
+        try: doc = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError: raise Refusal("--credentials-file does not contain valid JSON.")
+        require(isinstance(doc, dict) and set(doc) == {"public_key", "private_key"},
+                "--credentials-file must be a JSON object with exactly 'public_key' and 'private_key'.")
+        public_key, private_key = doc["public_key"], doc["private_key"]
+    else:
+        public_key = _masked_prompt("MongoDB Atlas public key")
+        private_key = _masked_prompt("MongoDB Atlas private key")
+    for name, value in (("public_key", public_key), ("private_key", private_key)):
+        require(isinstance(value, str) and 1 <= len(value) <= 256, f"{name} must be a non-empty string under 256 characters.")
+    store_secret(p, cfg, "mongodb_atlas_public_key", public_key)
+    store_secret(p, cfg, "mongodb_atlas_private_key", private_key)
     p.stage("MONGODB_ATLAS_CREDENTIALS_STORED")
     return {"status": "stored", "backend": _keychain_backend()}
 
@@ -720,6 +740,33 @@ def remove_mongodb_atlas_credentials(p, cfg):
     delete_secret(p, cfg, "mongodb_atlas_private_key")
     p.stage("MONGODB_ATLAS_CREDENTIALS_REMOVED")
     return {"status": "removed"}
+
+def set_secret(p, cfg, name, credentials_file):
+    # Generalizes the store beyond mongodb-atlas to any single-value "required
+    # application secret" ADIE's own local process needs (not one a deployed AWS
+    # resource needs - those already belong in AWS-native storage via --secrets-file,
+    # see ecs_secret_values/prepare_infra's ec2/ecs secrets-file handling). File content
+    # is read as-is and only whitespace-trimmed, not JSON-parsed - a single secret has
+    # no structure to validate.
+    #
+    # name is validated here, up front, even though store_secret would also validate it
+    # (via SECRET_NAME/_secret_service_name) - an invalid name must never reach the
+    # masked-prompt branch below first. Confirmed live: without this, an invalid name
+    # with no --credentials-file blocks on a real, uninterruptible getpass.getpass()
+    # call before store_secret's own check ever runs, rather than refusing immediately.
+    require(bool(SECRET_NAME.fullmatch(name)), f"Invalid secret name: {name!r}.")
+    if credentials_file:
+        path = Path(credentials_file)
+        require(path.is_file() and not path.is_symlink(), "--credentials-file must be an existing, non-symlink file.")
+        value = path.read_text(encoding="utf-8").strip()
+    else:
+        value = _masked_prompt(f"Value for secret {name!r}")
+    store_secret(p, cfg, name, value)
+    return {"status": "stored", "name": name, "backend": _keychain_backend()}
+
+def remove_secret(p, cfg, name):
+    delete_secret(p, cfg, name)
+    return {"status": "removed", "name": name}
 
 COMPANY_BOOTSTRAP_OPERATOR_ACTIONS = ["iam:CreatePolicy", "iam:CreateRole", "iam:PutRolePolicy",
                                        "iam:TagPolicy", "iam:TagRole", "iam:GetPolicy", "iam:GetRole"]
@@ -1027,6 +1074,12 @@ def _run_powershell(script, stdin_value, timeout=30):
 
 def store_secret(p, cfg, name, value):
     require(isinstance(value, str) and 1 <= len(value) <= 4096, "Secret value must be a non-empty string under 4096 characters.")
+    # Rotation, not just first-time setup: a value already present for this exact name
+    # means this call is replacing it, not creating it - the audit trail should say which
+    # happened, since "a secret was rotated" and "a secret was set for the first time" are
+    # meaningfully different events to review later. Checked before the write, not after,
+    # so the rotation flag reflects what was true going in.
+    rotated = retrieve_secret(p, cfg, name) is not None
     service = _secret_service_name(cfg, name)
     backend = _keychain_backend()
     if backend == "macos-keychain":
@@ -1042,11 +1095,17 @@ def store_secret(p, cfg, name, value):
         secrets_dir = p.dir / "secrets"; secrets_dir.mkdir(mode=0o700, exist_ok=True)
         path = secrets_dir / f"{service}.enc"
         require(not path.is_symlink(), "Unsafe secret file symlink.")
+        # Employees must never hand-edit this file - it's opaque ciphertext anyway, but
+        # marking it read-only is a cheap, real nudge against an accidental edit (e.g. in
+        # an editor that autosaves), not just a comment nobody reads. Cleared before
+        # overwriting on rotation, since this is the one legitimate way this file changes.
+        if path.exists(): path.chmod(0o600)
         path.write_text(cipher, encoding="utf-8")
+        path.chmod(0o400)
     else:
         raise Refusal("No OS secure credential store is available on this platform (no macOS Keychain, Linux secret-tool, "
                        "or Windows found) - cannot store this secret locally.")
-    p.log("SECRET_STORED", name=name)  # never the value
+    p.log("SECRET_ROTATED" if rotated else "SECRET_STORED", name=name)  # never the value
 
 def retrieve_secret(p, cfg, name):
     # Best-effort, read-only: any failure (not found, backend unavailable, decrypt
@@ -1083,7 +1142,9 @@ def delete_secret(p, cfg, name):
                                  capture_output=True, text=True, timeout=30, env=clean_env())
     elif backend == "windows-dpapi":
         path = p.dir / "secrets" / f"{service}.enc"
-        if path.is_file() and not path.is_symlink(): path.unlink()
+        if path.is_file() and not path.is_symlink():
+            path.chmod(0o600)  # read-only (set by store_secret) blocks unlink on Windows
+            path.unlink()
     p.log("SECRET_DELETED", name=name)
 
 # Pinned deliberately (not auto-discovered) - every Terraform module here already
@@ -1615,6 +1676,17 @@ def prepare_tf_plan(p,cfg):
     # visible immediately, not silently treated as "permissions are fine."
     permission_check=preflight_permissions(cfg,pattern)
     verify_state_bucket(cfg)
+    # Centralized config/auth: fail fast and clearly here, before terraform ever runs,
+    # rather than letting it fail deep inside a terraform subprocess call with an opaque
+    # provider-authentication error - the same "clear guidance before a cryptic failure"
+    # standard preflight_permissions already applies to AWS permissions. Checks both the
+    # ephemeral cfg field maybe_inject_mongodb_atlas_credentials would have already set
+    # (credentials stored locally) and the ambient environment (an employee who still
+    # prefers exporting the env vars by hand) - either is sufficient.
+    if pattern=="mongodb-atlas" and not (cfg.get("_mongodb_atlas_public_key") or os.environ.get("MONGODB_ATLAS_PUBLIC_KEY")):
+        raise Refusal("MongoDB Atlas credentials are not available - run `set-mongodb-atlas-credentials` yourself "
+                       "(prompts for the public/private key interactively, input hidden; never paste them into "
+                       "chat with your agent) and retry.")
     tf_run(p,cfg,"init","-input=false","-no-color")
     tf_run(p,cfg,"validate","-no-color")
     tf_run(p,cfg,"plan","-input=false","-no-color","-out=approved.tfplan")
@@ -3499,8 +3571,13 @@ def parser():
     x.add_argument("--org-id",required=True); x.add_argument("--atlas-region",required=True); x.add_argument("--allowed-cidr",required=True)
     x.add_argument("--db-username",default="adie_admin"); x.add_argument("--db-name",default="app")
     x=sub.add_parser("set-mongodb-atlas-credentials")
-    x.add_argument("--credentials-file",required=True)
+    # Optional: omit to be prompted interactively instead (masked, local-only input -
+    # see _masked_prompt). Never pass the secret value itself as a CLI argument either way.
+    x.add_argument("--credentials-file",default="")
     x=sub.add_parser("remove-mongodb-atlas-credentials")
+    x=sub.add_parser("set-secret")
+    x.add_argument("--name",required=True); x.add_argument("--credentials-file",default="")
+    x=sub.add_parser("remove-secret"); x.add_argument("--name",required=True)
     x=sub.add_parser("prepare-bedrock-access"); x.add_argument("--model-ids",required=True)
     x=sub.add_parser("prepare-eks")
     x.add_argument("--subnet-ids",required=True); x.add_argument("--cluster-endpoint-public-access-cidrs",required=True)
@@ -3562,6 +3639,10 @@ def main(argv=None):
             with p.lock(): result=set_mongodb_atlas_credentials(p,p.config(),a.credentials_file)
         elif a.cmd=="remove-mongodb-atlas-credentials":
             with p.lock(): result=remove_mongodb_atlas_credentials(p,p.config())
+        elif a.cmd=="set-secret":
+            with p.lock(): result=set_secret(p,p.config(),a.name,a.credentials_file)
+        elif a.cmd=="remove-secret":
+            with p.lock(): result=remove_secret(p,p.config(),a.name)
         else:
             # Root-cause fix: auto-adopt a newly-available company role and/or state
             # bucket BEFORE every project-scoped command, not only at init - so simply

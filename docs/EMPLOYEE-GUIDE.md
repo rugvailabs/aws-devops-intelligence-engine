@@ -42,7 +42,18 @@ Before `init`, ask your agent to run `check-credentials --profile <name>` (or ru
 
 If you're not sure whether you're in the right terminal, run `doctor` - its `hostname` and `home` fields should match your own computer. A browser-based remote shell (like AWS CloudShell) will show different values, which is the tell that commands typed there won't reach your actual machine.
 
-## 5. What ADIE can actually deploy
+## 5. Only if your deployment needs a secret beyond AWS (e.g. MongoDB Atlas)
+
+Most patterns need nothing beyond what step 3 already set up - skip straight to step 6. A few (currently just `mongodb-atlas`) authenticate to a non-AWS provider and need one credential stored once:
+
+- Run `set-mongodb-atlas-credentials` yourself, in the same real local terminal as step 3 (not through your agent). Leave off `--credentials-file` and it prompts you interactively, twice, once each for the public key and the private key - the terminal hides what you type (no characters echoed back), and neither value is ever sent to your agent or appears anywhere in your chat history. If you'd rather not type them live, `--credentials-file <path>` reads a JSON file you create yourself (`{"public_key": "...", "private_key": "..."}`) - same rule either way: never paste the value into chat.
+- It's encrypted immediately using your own operating system's credential store (macOS Keychain, Windows, or Linux's secret-tool) and only ever decrypted locally, for ADIE's own use, right before it's needed. From then on, every command that needs it retrieves it automatically - you never type it again.
+- **Never open or hand-edit the encrypted file this creates under `.adie/secrets/`** - it's opaque ciphertext, hand-editing it just breaks it (the file is also marked read-only to make an accidental edit less likely). If the credential ever needs to change (a rotated API key, a revoked-and-reissued one), just run `set-mongodb-atlas-credentials` again with the new value - it replaces the old one and the change is recorded in your project's audit log as a rotation, not a fresh setup.
+- To remove it entirely (e.g. switching providers), run `remove-mongodb-atlas-credentials`.
+- The same mechanism also works for any other single secret your agent tells you is needed, via the generic `set-secret --name <name>` / `remove-secret --name <name>` (same interactive-prompt-or-file rule). This is never used for your AWS credentials - those stay exactly where step 3 put them (your AWS CLI's own profile/SSO/STS setup); ADIE never duplicates them anywhere else.
+- If you ever see a refusal naming a missing credential before `tf-plan` runs, that's this check catching it early, on purpose - run the `set-*-credentials` command it names, then retry the exact command that refused.
+
+## 6. What ADIE can actually deploy
 
 Twelve patterns are fully automatic end to end (plan, approve, provision - with release/rollback or a pause-and-resume lifecycle where it applies). Ask your agent which one fits your app, or read [references/03-architecture.md](../skills/adie/references/03-architecture.md).
 
@@ -63,7 +74,7 @@ Twelve patterns are fully automatic end to end (plan, approve, provision - with 
 
 Anything not in this table - running an app inside EC2/Lightsail/EKS, connecting Amplify to GitHub, SageMaker, messaging, or anything in an existing/already-running account - stays a guided, manual conversation with your agent, not an automatic action. Your agent will tell you clearly when something is guided-only rather than silently doing something else instead.
 
-## 6. Ask the agent to work
+## 7. Ask the agent to work
 
 Open your actual application folder in Claude Code or Codex - not the ADIE skill's own folder. Example prompts:
 
@@ -83,7 +94,7 @@ Open your actual application folder in Claude Code or Codex - not the ADIE skill
 
 "Use ADIE to find recurring AWS charges and prepare a safe pause plan. Do not stop or delete anything."
 
-## 7. Approving a change
+## 8. Approving a change
 
 Before anything is created, changed, started, stopped, or backed up, your agent will show you the plan, its cost, and a fingerprint, then ask you to run an `approve --kind <...>` command yourself, directly in your own trusted terminal - never through the agent, never through a copy-pasted automation. It will ask you to type back an exact line that looks like:
 
@@ -91,7 +102,7 @@ Before anything is created, changed, started, stopped, or backed up, your agent 
 
 Type exactly that challenge text back, after reading the plan, price, and target account it describes. A wrong or missing answer cancels the approval; nothing happens silently. Approvals expire after 60 minutes and can only be used once.
 
-## 8. Error recovery and troubleshooting
+## 9. Error recovery and troubleshooting
 
 | You see | What it means | What to do |
 |---|---|---|
