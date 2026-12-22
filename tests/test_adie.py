@@ -1608,6 +1608,130 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(result["policy_arn"],policy_arn)
         self.assertFalse(self.p.p("infra-approval.json").exists())
 
+    # --- cost-alerts: AWS Budget + Cost Anomaly Detection (notify only, never a spend cap) --
+    def planned_cost_alerts(self):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="cost-alerts"))
+        self.p.save("plan.json",plan)
+        return plan
+    def test_cost_alerts_plan_accepted(self):
+        self.assertEqual(self.planned_cost_alerts()["pattern"],"cost-alerts")
+    def test_prepare_cost_alerts_defaults(self):
+        self.planned_cost_alerts()
+        with patch.object(adie,"aws") as aws:
+            result=adie.prepare_cost_alerts(self.p,CFG,alert_emails="a@example.com, b@example.com")
+        aws.assert_not_called()  # default scope needs no AWS call at prepare time
+        self.assertEqual(result["resource_name"],"adie-123456789012-demo-development")
+        v=adie.read_json(self.p.tf/"values.auto.tfvars.json")
+        self.assertEqual(v["alert_emails"],["a@example.com","b@example.com"])
+        self.assertEqual(v["monthly_limit_usd"],CFG["monthly_limit"])
+        self.assertEqual(v["anomaly_threshold_usd"],25.0); self.assertEqual(v["scope"],"account")
+        self.assertIn("main.tf",adie.verify_infra_inputs("cost-alerts",self.p,CFG))
+    def test_cost_alerts_rejects_bad_inputs(self):
+        for kwargs,msg in (({"alert_emails":"not-an-email"},"Invalid alert email"),
+                           ({"alert_emails":",".join(f"u{i}@example.com" for i in range(11))},"At most 10"),
+                           ({"alert_emails":"a@example.com","anomaly_threshold_usd":"0"},"positive dollar amount"),
+                           ({"alert_emails":"a@example.com","anomaly_threshold_usd":"abc"},"positive dollar amount"),
+                           ({"alert_emails":"a@example.com","scope":"everything"},"Scope must be")):
+            with self.subTest(kwargs=kwargs):
+                self.p=adie.Project(self.root); self.planned_cost_alerts()
+                shutil_tf=self.p.tf
+                if shutil_tf.exists(): __import__("shutil").rmtree(shutil_tf)
+                with self.assertRaisesRegex(adie.Refusal,msg):
+                    adie.prepare_cost_alerts(self.p,CFG,**kwargs)
+    @patch.object(adie,"identity",return_value=IDENT)
+    def test_cost_alerts_tag_scope_refused_when_tag_not_active(self,_):
+        self.planned_cost_alerts()
+        with patch.object(adie,"aws",return_value={"CostAllocationTags":[]}) as aws:
+            with self.assertRaisesRegex(adie.Refusal,"cost-allocation tag to be ACTIVE"):
+                adie.prepare_cost_alerts(self.p,CFG,alert_emails="a@example.com",scope="tags")
+        self.assertIn("list-cost-allocation-tags",aws.call_args.args)
+        self.assertFalse(self.p.tf.exists())
+    @patch.object(adie,"identity",return_value=IDENT)
+    def test_cost_alerts_tag_scope_allowed_when_tag_active(self,_):
+        self.planned_cost_alerts()
+        with patch.object(adie,"aws",return_value={"CostAllocationTags":[{"TagKey":"ADIEProject","Status":"Active"}]}):
+            adie.prepare_cost_alerts(self.p,CFG,alert_emails="a@example.com",scope="tags")
+        self.assertEqual(adie.read_json(self.p.tf/"values.auto.tfvars.json")["scope"],"tags")
+    def test_cost_alerts_cli_registered(self):
+        ns=adie.parser().parse_args(["prepare-cost-alerts","--alert-emails","a@example.com"])
+        self.assertEqual((ns.alert_emails,ns.anomaly_threshold_usd,ns.scope),("a@example.com","25","account"))
+        self.assertEqual(adie.parser().parse_args(["plan","--pattern","cost-alerts","--estimate","0","--priced-on","2024-01-01","--source","https://calculator.aws/","--assumptions","x"]).pattern,"cost-alerts")
+    def test_cost_alerts_actions_registered_and_in_boundary(self):
+        self.assertIn("cost-alerts",adie.EXECUTABLE_PATTERNS)
+        for a in ("budgets:ModifyBudget","ce:CreateAnomalyMonitor","ce:CreateAnomalySubscription"):
+            self.assertIn(a,adie.derive_boundary_actions(["cost-alerts"]))
+    def test_cost_alerts_has_no_release_adapter(self):
+        with self.assertRaisesRegex(adie.Refusal,"no release/deploy step"):
+            adie.release_adapter("cost-alerts")
+    def test_cost_alerts_module_is_notify_only(self):
+        # A budget is a notification, never an action: the module must not wire up any
+        # budget action (which could stop/modify resources) or any non-notify resource.
+        tf=(adie.ASSETS/"terraform/cost-alerts/main.tf").read_text(encoding="utf-8")
+        self.assertNotIn("aws_budgets_budget_action",tf)
+        self.assertEqual(adie.PATTERNS["cost-alerts"]["types"],{"aws_budgets_budget","aws_ce_anomaly_monitor","aws_ce_anomaly_subscription"})
+    TAGS=[{"Key":"ADIEProject","Value":"demo"},{"Key":"Environment","Value":"development"}]
+    def test_cost_alerts_existence_checks(self):
+        name="adie-123456789012-demo-development"
+        def fake(result):
+            return patch.object(adie,"_aws_resource_status",side_effect=result)
+        with fake([{"status":"not_found"}]):
+            self.assertEqual(adie._check_budget_exists(CFG,name),{"status":"not_found"})
+        with fake([{"status":"exists","body":{}},{"status":"exists","body":{"ResourceTags":self.TAGS}}]):
+            self.assertEqual(adie._check_budget_exists(CFG,name),{"status":"exists"})
+        with fake([{"status":"exists","body":{}},{"status":"exists","body":{"ResourceTags":[{"Key":"ADIEProject","Value":"other"}]}}]):
+            self.assertEqual(adie._check_budget_exists(CFG,name),{"status":"owned_by_other"})
+        with fake([{"status":"exists","body":{"AnomalyMonitors":[]}}]):
+            self.assertEqual(adie._check_anomaly_monitor_exists(CFG,name),{"status":"not_found"})
+        # A truncated listing without the name is inconclusive, never "not_found".
+        with fake([{"status":"exists","body":{"AnomalyMonitors":[],"NextPageToken":"t"}}]):
+            self.assertEqual(adie._check_anomaly_monitor_exists(CFG,name),{"status":"check_failed"})
+        sub={"AnomalySubscriptions":[{"SubscriptionName":name+"-anomaly","SubscriptionArn":"arn:aws:ce::123456789012:anomalysubscription/x"}]}
+        with fake([{"status":"exists","body":sub},{"status":"exists","body":{"ResourceTags":self.TAGS}}]):
+            self.assertEqual(adie._check_anomaly_subscription_exists(CFG,name),{"status":"exists"})
+        for t in ("aws_budgets_budget","aws_ce_anomaly_monitor","aws_ce_anomaly_subscription"):
+            self.assertIn(t,adie.RESOURCE_EXISTENCE_CHECKS)
+    def cost_alerts_inventory(self):
+        name="adie-123456789012-demo-development"
+        inv={"config":adie.fingerprint(CFG),"budget_name":name+"-monthly","scope":"account",
+             "anomaly_monitor_arn":"arn:aws:ce::123456789012:anomalymonitor/m","anomaly_subscription_arn":"arn:aws:ce::123456789012:anomalysubscription/s"}
+        self.p.save("inventory.json",inv); return inv
+    def cost_alerts_aws(self,limit):
+        inv=self.cost_alerts_inventory()
+        def fake(cfg,*a,**kw):
+            if a[0]=="budgets": return {"Budget":{"BudgetName":inv["budget_name"],"BudgetLimit":{"Amount":limit}}}
+            if a[1]=="get-anomaly-monitors": return {"AnomalyMonitors":[{"MonitorArn":inv["anomaly_monitor_arn"]}]}
+            return {"AnomalySubscriptions":[{"MonitorArnList":[inv["anomaly_monitor_arn"]]}]}
+        return fake
+    def test_verify_cost_alerts_inventory(self):
+        with patch.object(adie,"aws",side_effect=self.cost_alerts_aws("30.0")):
+            adie.verify_cost_alerts_inventory(self.p,CFG)
+    def test_verify_cost_alerts_inventory_refuses_limit_mismatch(self):
+        with patch.object(adie,"aws",side_effect=self.cost_alerts_aws("999.0")):
+            with self.assertRaisesRegex(adie.Refusal,"does not match the approved monthly limit"):
+                adie.verify_cost_alerts_inventory(self.p,CFG)
+    @patch.object(adie,"tf_apply_monitored")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"tf_run")
+    def test_cost_alerts_mock_infra_provision(self, tf, _, _tam):
+        plan=self.planned_cost_alerts()
+        adie.prepare_cost_alerts(self.p,CFG,alert_emails="a@example.com")
+        binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
+        addrs=["aws_budgets_budget.monthly","aws_ce_anomaly_monitor.this","aws_ce_anomaly_subscription.this"]
+        doc={"resource_changes":[{"mode":"managed","type":a.split(".")[0],"address":a,"change":{"actions":["create"]}} for a in addrs]}
+        review={"kind":"infra","identity":IDENT,"config":adie.fingerprint(CFG),"architecture":adie.fingerprint(plan),
+                "files":adie.verify_infra_inputs("cost-alerts",self.p,CFG),"plan_file_sha256":adie.filehash(binary),
+                "changes":sorted(addrs),"cost":plan["cost"]}
+        self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
+        inv=self.cost_alerts_inventory()
+        outputs={"budget_name":inv["budget_name"],"anomaly_monitor_arn":inv["anomaly_monitor_arn"],
+                 "anomaly_subscription_arn":inv["anomaly_subscription_arn"],"scope":"account"}
+        tf.side_effect=[json.dumps(doc),json.dumps({k:{"value":v} for k,v in outputs.items()})]
+        with patch.object(adie,"resource_existence_status",return_value={"status":"not_found"}), \
+             patch.object(adie,"aws",side_effect=self.cost_alerts_aws("30.0")):
+            result=adie.provision(self.p,CFG)
+        self.assertEqual(result["budget_name"],inv["budget_name"])
+        self.assertFalse(self.p.p("infra-approval.json").exists())
+
     # --- EKS cluster + managed node group (workload deploy stays guided) --
     def planned_eks(self):
         plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="eks"))
@@ -2532,6 +2656,46 @@ class TestADIE(unittest.TestCase):
         aws.return_value=MagicMock(returncode=254,stdout="",stderr="An error occurred (InternalFailure): x")
         result=adie._aws_resource_status(CFG,("s3api","get-bucket-tagging","--bucket","x"),adie.S3_NOT_FOUND_RE)
         self.assertEqual(result["status"],"check_failed")
+    # --- First-apply existence check: must not dead-end every pattern -----------------
+    def test_every_pattern_resource_type_is_classified_for_existence_checks(self):
+        # Adding a pattern/resource type forces a decision: a checker, "safe without one"
+        # (idempotent config or AWS-enforced unique name), or knowingly fail-closed risk.
+        checked=set(adie.RESOURCE_EXISTENCE_CHECKS); safe=adie.SAFE_WITHOUT_EXISTENCE_CHECK; risky=adie.UNVERIFIABLE_DUPLICATE_RISK_TYPES
+        self.assertFalse(checked&safe); self.assertFalse(checked&risky); self.assertFalse(safe&risky)
+        for name,spec in adie.PATTERNS.items():
+            unclassified=spec["types"]-checked-safe-risky
+            self.assertFalse(unclassified,f"pattern {name!r}: unclassified resource types {sorted(unclassified)}")
+    def test_no_pattern_is_refused_on_its_first_apply_when_aws_has_nothing(self):
+        # Regression: the proactive check used to return "cannot independently verify" for
+        # any type without a checker, so tf-plan refused almost every pattern outright.
+        with patch.object(adie,"_aws_resource_status",return_value={"status":"not_found"}):
+            for name,spec in adie.PATTERNS.items():
+                addrs={f"{t}.x" for t in spec["types"]}
+                self.assertIsNone(adie._refuse_if_resources_not_confirmed_absent(CFG,addrs,prior_attempt=False),name)
+    def test_after_a_prior_attempt_only_duplicate_risk_types_still_refuse(self):
+        with patch.object(adie,"_aws_resource_status",return_value={"status":"not_found"}):
+            for t in adie.UNVERIFIABLE_DUPLICATE_RISK_TYPES:
+                self.assertRegex(adie._refuse_if_resources_not_confirmed_absent(CFG,{t+".x"},prior_attempt=True),"cannot independently verify")
+            safe={t+".x" for t in adie.SAFE_WITHOUT_EXISTENCE_CHECK}
+            self.assertIsNone(adie._refuse_if_resources_not_confirmed_absent(CFG,safe,prior_attempt=True))
+    def test_unclassified_type_always_fails_closed_even_on_first_apply(self):
+        self.assertRegex(adie._refuse_if_resources_not_confirmed_absent(CFG,{"aws_made_up.x"},prior_attempt=False),"cannot independently verify")
+    def test_existing_resource_still_refused_on_first_apply(self):
+        # A name collision with something already in AWS is caught regardless of attempt history.
+        with patch.object(adie,"resource_existence_status",return_value={"status":"exists"}):
+            self.assertRegex(adie._refuse_if_resources_not_confirmed_absent(CFG,{"aws_s3_bucket.site"},prior_attempt=False),"already exists")
+    def test_apply_attempted_before(self):
+        self.assertFalse(adie.apply_attempted_before(self.p))
+        self.p.stage("INFRA_REVIEW_READY"); self.assertFalse(adie.apply_attempted_before(self.p))
+        self.p.stage("PROVISIONING"); self.assertTrue(adie.apply_attempted_before(self.p))
+    def test_apply_attempted_before_detects_local_state_and_reconcile(self):
+        (self.root/"other").mkdir(); (self.root/"third").mkdir()
+        p2=adie.Project(self.root/"other"); p2.dir.mkdir(); p2.stage("PROVISION_RECONCILE_REQUIRED")
+        self.assertTrue(adie.apply_attempted_before(p2))
+        p3=adie.Project(self.root/"third"); p3.dir.mkdir(); p3.tf.mkdir(parents=True)
+        self.assertFalse(adie.apply_attempted_before(p3))
+        (p3.tf/"terraform.tfstate").write_text("{}",encoding="utf-8")
+        self.assertTrue(adie.apply_attempted_before(p3))
     def test_resource_existence_status_unknown_type(self):
         self.assertEqual(adie.resource_existence_status(CFG,"aws_instance","x")["status"],"unknown_type")
     @patch.object(adie,"aws")
@@ -4264,6 +4428,23 @@ class TestADIE(unittest.TestCase):
         self.assertIn("push:",content); self.assertIn("branches: ['main']",content)
         self.assertNotIn("@BRANCH@",content); self.assertNotIn("@NAME@",content); self.assertNotIn("@ACCOUNT@",content)
         self.assertTrue(result["auto_deploy"])
+    def test_ecs_autodeploy_template_builds_scans_and_gates_publish(self):
+        # The ECS auto-deploy workflow must really build the image (no placeholder that
+        # always fails), build before any AWS credential step, block on CRITICAL/HIGH ECR
+        # scan findings inside the build job, and only publish a digest the build job produced.
+        wf=(adie.ASSETS/"github/ecs-autodeploy.yml.txt").read_text(encoding="utf-8")
+        self.assertNotIn("ADMIN: fill in real commands",wf)
+        self.assertIn("docker build --pull --file Dockerfile --tag app:build .",wf)
+        build_job=wf[wf.index("  build:"):wf.index("  publish:")]
+        self.assertLess(build_job.index("docker build"),build_job.index("configure-aws-credentials"))
+        self.assertLess(build_job.index("docker push"),build_job.index("image-scan-complete"))
+        self.assertIn("describe-image-scan-findings",build_job)
+        self.assertIn('("CRITICAL", "HIGH")',build_job)
+        self.assertIn("needs: build",wf[wf.index("  publish:"):])
+        self.assertIn("ecr:DescribeImageScanFindings",wf)
+        # Pushed under the immutable commit-SHA tag, deployed by digest only.
+        self.assertIn("${{ github.sha }}",build_job)
+        self.assertIn("needs.build.outputs.digest",wf)
     def test_workflow_template_default_not_auto_deploy(self):
         # Sanity: argparse.Namespace with no auto_deploy attribute at all (every pre-existing
         # test fixture) must still behave exactly as before - getattr(...,False) default.
