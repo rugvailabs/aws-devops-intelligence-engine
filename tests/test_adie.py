@@ -3299,6 +3299,29 @@ class TestADIE(unittest.TestCase):
         # identity that is about to fail exactly as this live incident did.
         for action in ("iam:GetPolicyVersion","iam:GetRolePolicy"):
             self.assertIn(action,adie.COMPANY_BOOTSTRAP_OPERATOR_ACTIONS)
+
+    # --- Recurring root cause (GIndustries, CallTheDriver, Kala Nestham, Payroll): a
+    # documentation-grounded audit of the three patterns on the minimal deployment path
+    # (company-bootstrap, terraform-state-bootstrap, static) found three MORE instances
+    # of the identical class of gap already fixed for s3:ListBucket/route53:GetChange/
+    # iam:GetPolicyVersion - every Create/Put needs its own provider-internal read-back
+    # action, every tagged resource needs its own tag-read-back action. These are not
+    # four unrelated bugs; they are the same missing methodology step, found four times.
+    def test_static_pattern_covers_s3_bucket_ownership_controls_readback(self):
+        # aws_s3_bucket_ownership_controls: PutBucketOwnershipControls alone is not
+        # enough - Terraform's own Read of this resource calls GetBucketOwnershipControls.
+        self.assertIn("s3:GetBucketOwnershipControls",adie.PATTERN_REQUIRED_ACTIONS["static"])
+    def test_static_pattern_covers_cloudfront_oac_readback(self):
+        # aws_cloudfront_origin_access_control: CreateOriginAccessControl alone is not
+        # enough - its own Read calls GetOriginAccessControl.
+        self.assertIn("cloudfront:GetOriginAccessControl",adie.PATTERN_REQUIRED_ACTIONS["static"])
+    def test_static_pattern_covers_cloudfront_and_acm_tag_readback(self):
+        # Tag read-back is List, not Get, for both services - confirmed against each
+        # service's own IAM action reference, never assumed from TagResource's name.
+        self.assertIn("cloudfront:ListTagsForResource",adie.PATTERN_REQUIRED_ACTIONS["static"])
+        self.assertIn("acm:ListTagsForCertificate",adie.PATTERN_REQUIRED_ACTIONS["static"])
+    def test_terraform_state_bootstrap_covers_s3_bucket_ownership_controls_readback(self):
+        self.assertIn("s3:GetBucketOwnershipControls",adie.PATTERN_REQUIRED_ACTIONS["terraform-state-bootstrap"])
     @patch.object(adie,"preflight_permissions",return_value={"result":"ALLOWED"})
     def test_preflight_cli_works_without_company_role_arn(self,preflight):
         self.planned()
@@ -3449,6 +3472,162 @@ class TestADIE(unittest.TestCase):
         self.assertEqual(adie.parser().parse_args(["approve","--kind","deploy"]).kind,"deploy")
     def test_deploy_all_cli_registered(self):
         self.assertEqual(adie.parser().parse_args(["deploy-all"]).cmd,"deploy-all")
+
+    # --- run_pipeline: orchestrates tf-plan/approve/provision(/release/deploy) --------
+    def test_run_cli_registered(self):
+        ns=adie.parser().parse_args(["run"])
+        self.assertEqual(ns.cmd,"run"); self.assertEqual(ns.artifact,"")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
+    @patch.object(adie,"tf_apply_monitored")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"aws")
+    def test_run_pipeline_infra_only_pattern_one_approval(self, aws, tf_run, _, _tam, _res):
+        self.planned_ddb(); adie.prepare_infra("dynamodb",self.p,CFG,hash_key="pk")
+        (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_dynamodb_table","address":"aws_dynamodb_table.app","change":{"actions":["create"]}}]}
+        table_name="adie-123456789012-demo-development"
+        table_arn=f"arn:aws:dynamodb:{CFG['region']}:123456789012:table/{table_name}"
+        tf_run.side_effect=["","","",json.dumps(doc),json.dumps(doc),
+                             json.dumps({"table_name":{"value":table_name},"table_arn":{"value":table_arn}})]
+        def fake_aws(c,*cmd,**kw):
+            if cmd[:2]==("iam","simulate-principal-policy"):
+                requested=cmd[cmd.index("--action-names")+1:cmd.index("--context-entries")]
+                return {"EvaluationResults":[{"EvalActionName":a,"EvalDecision":"allowed"} for a in requested]}
+            if cmd[:2]==("dynamodb","describe-table"): return {"Table":{"TableArn":table_arn,"TableStatus":"ACTIVE"}}
+            if cmd[:2]==("dynamodb","list-tags-of-resource"): return {"Tags":[{"Key":"ADIEProject","Value":"demo"},{"Key":"Environment","Value":"development"}]}
+            raise AssertionError(cmd)
+        aws.side_effect=fake_aws
+        with patch.object(sys.stdin,"isatty",return_value=True), patch.object(sys.stdout,"isatty",return_value=True), \
+             patch("builtins.input",side_effect=lambda prompt: prompt.split("type ",1)[1].rsplit(" : ",1)[0]) as fake_input:
+            result=adie.run_pipeline(self.p,CFG)
+            self.assertEqual(fake_input.call_count,1)
+        self.assertEqual(result["table_name"],table_name)
+        self.assertEqual(adie.report(self.p)["state"]["stage"],"PROVISIONED")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
+    @patch.object(adie,"tf_apply_monitored")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"aws")
+    @patch.object(adie.urllib.request,"urlopen")
+    def test_run_pipeline_first_deploy_full_round_trip_one_approval(self, urlopen, aws, tf_run, verify_inv, _, _tam, _res):
+        self.planned(); adie.prepare_static(self.p,CFG,False)
+        (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_s3_bucket","address":"aws_s3_bucket.site","change":{"actions":["create"]}}]}
+        tf_run.side_effect=["","","",json.dumps(doc),json.dumps(doc),
+                             json.dumps({"bucket":{"value":"b"},"distribution_id":{"value":"D1111"},"domain":{"value":"test.cloudfront.net"}})]
+        verify_inv.return_value={"bucket":"b","distribution_id":"D1111","domain":"test.cloudfront.net","config":adie.fingerprint(CFG)}
+        def fake_aws(c,*cmd,**kw):
+            if cmd[:2]==("cloudfront","create-invalidation"): return {"Invalidation":{"Id":"INV"}}
+            if cmd[:2]==("s3api","put-object"): return {"VersionId":"v1-"+cmd[cmd.index("--key")+1]}
+            return {}
+        aws.side_effect=fake_aws
+        response=urlopen.return_value.__enter__.return_value
+        response.status=200; response.geturl.return_value="https://test.cloudfront.net/"; response.read.return_value=(self.build/"index.html").read_bytes()
+        with patch.object(sys.stdin,"isatty",return_value=True), patch.object(sys.stdout,"isatty",return_value=True), \
+             patch("builtins.input",side_effect=lambda prompt: prompt.split("type ",1)[1].rsplit(" : ",1)[0]) as fake_input:
+            result=adie.run_pipeline(self.p,CFG,"public")
+            self.assertEqual(fake_input.call_count,1,"run must prompt for exactly one human approval")
+        self.assertIn("distribution_id",result["infra"]); self.assertIn("verified",result["release"])
+        self.assertEqual(adie.read_json(self.p.p("state.json"))["stage"],"DEPLOYED_FULL")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"verify_inventory")
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"aws")
+    @patch.object(adie.urllib.request,"urlopen")
+    def test_run_pipeline_redeploy_to_existing_infra_uses_release_only_approval(self, urlopen, aws, tf_run, verify_inv, _, _res):
+        self.planned(); adie.prepare_static(self.p,CFG,False)
+        self.p.save("inventory.json",{"bucket":"b","distribution_id":"D1111","domain":"test.cloudfront.net","config":adie.fingerprint(CFG)})
+        verify_inv.return_value={"bucket":"b","distribution_id":"D1111","domain":"test.cloudfront.net","config":adie.fingerprint(CFG)}
+        def fake_aws(c,*cmd,**kw):
+            if cmd[:2]==("cloudfront","create-invalidation"): return {"Invalidation":{"Id":"INV"}}
+            if cmd[:2]==("s3api","put-object"): return {"VersionId":"v1-"+cmd[cmd.index("--key")+1]}
+            return {}
+        aws.side_effect=fake_aws
+        response=urlopen.return_value.__enter__.return_value
+        response.status=200; response.geturl.return_value="https://test.cloudfront.net/"; response.read.return_value=(self.build/"index.html").read_bytes()
+        with patch.object(sys.stdin,"isatty",return_value=True), patch.object(sys.stdout,"isatty",return_value=True), \
+             patch("builtins.input",side_effect=lambda prompt: prompt.split("type ",1)[1].rsplit(" : ",1)[0]) as fake_input:
+            result=adie.run_pipeline(self.p,CFG,"public")
+            self.assertEqual(fake_input.call_count,1,"redeploy to existing infra must require exactly one (release) approval")
+        self.assertIn("verified",result)
+        tf_run.assert_not_called()  # proves prepare_deploy/deploy_all's create-only tf-plan path was never hit
+        self.assertEqual(adie.read_json(self.p.p("state.json"))["stage"],"VERIFIED_INDEX")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
+    @patch.object(adie,"tf_apply_monitored")
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"aws")
+    def test_run_pipeline_skips_approve_when_valid_unconsumed_approval_exists(self, aws, tf_run, _, _tam, _res):
+        plan=self.planned_ddb(); adie.prepare_infra("dynamodb",self.p,CFG,hash_key="pk")
+        binary=self.p.tf/"approved.tfplan"; binary.write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_dynamodb_table","address":"aws_dynamodb_table.app","change":{"actions":["create"]}}]}
+        review={"kind":"infra","identity":IDENT,"config":adie.fingerprint(CFG),"architecture":adie.fingerprint(plan),
+                "files":adie.verify_infra_inputs("dynamodb",self.p,CFG),"plan_file_sha256":adie.filehash(binary),
+                "changes":["aws_dynamodb_table.app"],"cost":plan["cost"]}
+        self.p.save("infra-review.json",review); self.p.save("infra-approval.json",{"review":adie.fingerprint(review),"approved_at":adie.now().isoformat()})
+        table_name="adie-123456789012-demo-development"
+        table_arn=f"arn:aws:dynamodb:{CFG['region']}:123456789012:table/{table_name}"
+        tf_run.side_effect=[json.dumps(doc),json.dumps({"table_name":{"value":table_name},"table_arn":{"value":table_arn}})]
+        def fake(c,*cmd,**kw):
+            if cmd[:2]==("dynamodb","describe-table"): return {"Table":{"TableArn":table_arn,"TableStatus":"ACTIVE"}}
+            if cmd[:2]==("dynamodb","list-tags-of-resource"): return {"Tags":[{"Key":"ADIEProject","Value":"demo"},{"Key":"Environment","Value":"development"}]}
+            raise AssertionError(cmd)
+        aws.side_effect=fake
+        with patch("builtins.input",side_effect=AssertionError("must not prompt when a valid approval already exists")) as fake_input:
+            result=adie.run_pipeline(self.p,CFG)
+        fake_input.assert_not_called()
+        self.assertEqual(result["table_name"],table_name)
+        self.assertEqual(adie.report(self.p)["state"]["stage"],"PROVISIONED")
+    @patch.object(adie,"resource_existence_status",return_value={"status":"not_found"})
+    @patch.object(adie,"tf_apply_monitored",side_effect=adie.Refusal("transient boom"))
+    @patch.object(adie,"identity",return_value=IDENT)
+    @patch.object(adie,"tf_run")
+    @patch.object(adie,"aws")
+    def test_run_pipeline_propagates_reconcile_required_without_looping(self, aws, tf_run, _, _tam, _res):
+        self.planned_ddb(); adie.prepare_infra("dynamodb",self.p,CFG,hash_key="pk")
+        (self.p.tf/"approved.tfplan").write_bytes(b"mock-binary-plan")
+        doc={"resource_changes":[{"mode":"managed","type":"aws_dynamodb_table","address":"aws_dynamodb_table.app","change":{"actions":["create"]}}]}
+        tf_run.side_effect=["","","",json.dumps(doc),json.dumps(doc)]
+        def fake_aws(c,*cmd,**kw):
+            if cmd[:2]==("iam","simulate-principal-policy"):
+                requested=cmd[cmd.index("--action-names")+1:cmd.index("--context-entries")]
+                return {"EvaluationResults":[{"EvalActionName":a,"EvalDecision":"allowed"} for a in requested]}
+            raise AssertionError(cmd)
+        aws.side_effect=fake_aws
+        with patch.object(sys.stdin,"isatty",return_value=True), patch.object(sys.stdout,"isatty",return_value=True), \
+             patch("builtins.input",side_effect=lambda prompt: prompt.split("type ",1)[1].rsplit(" : ",1)[0]) as fake_input:
+            with self.assertRaisesRegex(adie.Refusal,"To resume"):
+                adie.run_pipeline(self.p,CFG)
+            self.assertEqual(fake_input.call_count,1,"must not silently re-prompt or loop past a non-transient failure")
+        self.assertEqual(adie.read_json(self.p.p("state.json"))["stage"],"PROVISION_RECONCILE_REQUIRED")
+    def test_run_pipeline_requires_artifact_for_release_pattern(self):
+        self.planned(); adie.prepare_static(self.p,CFG,False)
+        with self.assertRaisesRegex(adie.Refusal,"--artifact is required"):
+            adie.run_pipeline(self.p,CFG)
+    def test_run_pipeline_refuses_guided_pattern(self):
+        plan=adie.plan_object(CFG,adie.inspect(self.root),args(pattern="guided"))
+        self.p.save("plan.json",plan)
+        with self.assertRaisesRegex(adie.Refusal,"no automated pipeline"):
+            adie.run_pipeline(self.p,CFG)
+
+    # --- _next_step_hint: read-only, zero AWS calls, zero execution -------------------
+    def test_next_step_hint_before_plan(self):
+        self.assertEqual(adie._next_step_hint(self.p),"Run `plan` to begin.")
+    def test_next_step_hint_reconcile_required(self):
+        self.planned(); self.p.stage("PROVISION_RECONCILE_REQUIRED")
+        self.assertIn("fresh approval",adie._next_step_hint(self.p))
+    def test_next_step_hint_terminal_infra_only(self):
+        self.planned_ddb(); self.p.stage("PROVISIONED")
+        self.assertEqual(adie._next_step_hint(self.p),"Pipeline complete.")
+    def test_next_step_hint_terminal_full_deploy(self):
+        self.planned(); self.p.stage("DEPLOYED_FULL")
+        self.assertEqual(adie._next_step_hint(self.p),"Pipeline complete.")
+    def test_next_step_hint_mid_pipeline(self):
+        self.planned(); self.p.stage("INFRA_REVIEW_READY")
+        self.assertEqual(adie._next_step_hint(self.p),"Run `run` to continue.")
 
     # --- Company bootstrap: input validators ---------------------------------
     def test_trusted_principal_arn_list_accepts_role_and_user_arns(self):

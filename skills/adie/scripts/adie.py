@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-VERSION = "2.0.0-rc20"
+VERSION = "2.0.0-rc22"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 SKIP = {".git", ".adie", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "vendor", ".terraform"}
 REGION = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
@@ -373,11 +373,28 @@ EXECUTABLE_PATTERNS = {"static", "ecs", "dynamodb", "rds-postgres", "lambda", "g
 # change. preflight_permissions() below uses this to fail fast and clearly before a real
 # terraform apply would hit AccessDenied partway through. mongodb-atlas uses the Atlas
 # provider's own API-key auth, not AWS IAM at all - deliberately empty, not an oversight.
+# Confirmed, recurring methodology gap (GIndustries, CallTheDriver, Kala Nestham, Payroll -
+# four independent live deployments each found a DIFFERENT instance of the SAME class of
+# missing permission): this registry was built by auditing what ADIE's own Python code
+# calls directly via aws() - never systematically verified against what the Terraform AWS
+# provider itself calls INTERNALLY for each resource's full lifecycle. Every Create/Put call
+# almost always needs a paired read-back action (the provider's own Read, right after
+# Create, to populate computed Terraform attributes - e.g. CreateBucket needs ListBucket for
+# HeadBucket, CreatePolicy needs GetPolicy+GetPolicyVersion, PutBucketOwnershipControls needs
+# GetBucketOwnershipControls, CreateOriginAccessControl needs GetOriginAccessControl), and
+# every TagResource-style call on a tagged resource almost always needs its own tag-read-back
+# action (ListTagsForResource/ListTagsForCertificate - NOT a Get-style call, confirmed against
+# AWS's own documentation per service, never assumed from the service's other action names).
+# When adding a NEW Terraform resource to any module, add BOTH halves for it here - verified
+# against AWS's own IAM action reference for that exact resource type, not inferred from
+# pattern-matching another service's naming convention.
 PATTERN_REQUIRED_ACTIONS = {
     "static": ["s3:CreateBucket", "s3:ListBucket", "s3:PutBucketTagging", "s3:GetBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
+               "s3:GetBucketOwnershipControls",
                "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutBucketPolicy", "s3:GetBucketPolicy",
-               "cloudfront:CreateOriginAccessControl", "cloudfront:CreateDistribution", "cloudfront:TagResource", "cloudfront:GetDistribution",
-               "acm:RequestCertificate", "acm:DescribeCertificate", "acm:AddTagsToCertificate",
+               "cloudfront:CreateOriginAccessControl", "cloudfront:GetOriginAccessControl", "cloudfront:CreateDistribution",
+               "cloudfront:TagResource", "cloudfront:ListTagsForResource", "cloudfront:GetDistribution",
+               "acm:RequestCertificate", "acm:DescribeCertificate", "acm:AddTagsToCertificate", "acm:ListTagsForCertificate",
                "route53:ChangeResourceRecordSets", "route53:GetChange", "route53:GetHostedZone", "route53:ListResourceRecordSets", "tag:GetResources"],
     "ecs": ["ecr:CreateRepository", "ecr:TagResource", "ecr:DescribeRepositories", "ecr:DescribeImages", "ecr:ListTagsForResource",
             "logs:CreateLogGroup", "logs:TagLogGroup", "iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy",
@@ -441,6 +458,7 @@ PATTERN_REQUIRED_ACTIONS = {
             "eks:UpdateNodegroupConfig", "iam:CreateRole", "iam:GetRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:PassRole",
             "iam:TagRole", "ec2:DescribeSubnets", "ec2:DescribeVpcs", "ec2:DescribeRouteTables", "ec2:DescribeSecurityGroups"],
     "terraform-state-bootstrap": ["s3:CreateBucket", "s3:ListBucket", "s3:PutBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:PutBucketOwnershipControls",
+                                  "s3:GetBucketOwnershipControls",
                                   "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutBucketPolicy", "s3:GetBucketPolicy",
                                   "s3:GetBucketTagging"],
 }
@@ -3072,6 +3090,49 @@ def deploy_all(p,cfg):
     p.stage("DEPLOYED_FULL")
     return {"infra":infra_result,"release":release_result}
 
+def run_pipeline(p,cfg,artifact=""):
+    # Orchestrates the manual tf-plan/approve/provision(/prepare-release/approve/deploy)
+    # sequence a human would otherwise type by hand, one command at a time, re-running
+    # status themselves between each to see what's next. Every leaf call below is an
+    # existing, unmodified, already-tested function - this adds routing, not mutation:
+    # which of three recipes applies is decided purely from current_pattern(p) (infra-only
+    # vs. release pattern) and whether inventory.json exists (first stand-up vs. redeploy
+    # to already-provisioned infra - deploy_all()/prepare_deploy() assume the former and
+    # would fail check_changes()'s create-only rule on the latter, so redeploys go through
+    # prepare_release/deploy directly instead). The try/checked_review/except Refusal
+    # pattern is the entire "safe to auto-advance" rule: a still-valid, unconsumed approval
+    # skips straight to execution (clean resume after a crash between approve and
+    # provision/deploy); anything else (missing/expired/mismatched) regenerates the review
+    # and requires the same unmodified, human-typed approve() challenge as every other
+    # command. Bounded retry/stall/timeout handling on failure is inherited for free from
+    # provision()'s own call to tf_apply_monitored - a non-transient Refusal propagates
+    # unchanged, same *_RECONCILE_REQUIRED guidance as today, and is never auto-retried.
+    pattern=current_pattern(p)
+    require(pattern in EXECUTABLE_PATTERNS,f"The {pattern!r} pattern has no automated pipeline; this is a guided/manual task.")
+    if pattern not in RELEASE_ADAPTERS:
+        try: checked_review(p,cfg,"infra")
+        except Refusal: prepare_tf_plan(p,cfg); approve(p,cfg,"infra")
+        return provision(p,cfg)
+    if p.p("inventory.json").exists():
+        require(bool(artifact),"This pattern has a release step; --artifact is required.")
+        try: checked_review(p,cfg,"release")
+        except Refusal: prepare_release(p,cfg,artifact); approve(p,cfg,"release")
+        return deploy(p,cfg)
+    require(bool(artifact),"This pattern has a release step; --artifact is required.")
+    try: checked_review(p,cfg,"deploy")
+    except Refusal: prepare_deploy(p,cfg,artifact); approve(p,cfg,"deploy")
+    return deploy_all(p,cfg)
+
+def _next_step_hint(p):
+    if not p.p("plan.json").exists(): return "Run `plan` to begin."
+    stage=p.get("state.json").get("stage","") if p.p("state.json").exists() else ""
+    if stage.endswith("_RECONCILE_REQUIRED"):
+        return "Reconcile the underlying issue, then run `run` - it will regenerate the review and ask for a fresh approval."
+    pattern=p.get("plan.json")["pattern"]
+    if stage=="DEPLOYED_FULL" or (stage=="PROVISIONED" and pattern not in RELEASE_ADAPTERS):
+        return "Pipeline complete."
+    return "Run `run` to continue."
+
 def doctor():
     tools={}; path_warnings={}
     for x in ("aws","terraform","git","gh","docker","node","npm"):
@@ -3828,6 +3889,7 @@ def parser():
     x=sub.add_parser("prepare-restore"); x.add_argument("--snapshot-identifier",required=True); x.add_argument("--new-instance-identifier",required=True)
     x=sub.add_parser("prepare-release"); x.add_argument("--artifact",required=True)
     x=sub.add_parser("prepare-deploy"); x.add_argument("--artifact",required=True)
+    x=sub.add_parser("run"); x.add_argument("--artifact",default="")
     x=sub.add_parser("approve"); x.add_argument("--kind",choices=["infra","release","rollback","stop","start","backup","scale","restore","github-pr","deploy","widen-company-bootstrap"],required=True)
     x=sub.add_parser("github-template"); x.add_argument("--role",required=True); x.add_argument("--artifact",required=True)
     x.add_argument("--auto-deploy",action="store_true",dest="auto_deploy")
@@ -3984,6 +4046,8 @@ def main(argv=None):
                 with p.lock(): result=deploy(p,c)
             elif a.cmd=="deploy-all":
                 with p.lock(): result=deploy_all(p,c)
+            elif a.cmd=="run":
+                with p.lock(): result=run_pipeline(p,c,a.artifact)
             elif a.cmd=="prepare-rollback":
                 with p.lock(): result=prepare_rollback(p,c)
             elif a.cmd=="rollback":
@@ -4001,7 +4065,7 @@ def main(argv=None):
                 with p.lock(): result=iam_template(p,c)
             elif a.cmd=="diagnose": result=diagnose(p,c)
             elif a.cmd in ("status","resume","audit"):
-                result={"identity":identity(c),"record":report(p),"action":"Read-only; reconcile externally before any retry."}
+                result={"identity":identity(c),"record":report(p),"action":"Read-only; reconcile externally before any retry.","next_step":_next_step_hint(p)}
                 if p.p("inventory.json").exists(): result["static_inventory_verified"]=verify_inventory(p,c)
                 if p.p("provision-progress.json").exists(): result["provision_progress"]=p.get("provision-progress.json")
             else:
